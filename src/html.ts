@@ -1,4 +1,4 @@
-import type { QuietHours } from "./alerts";
+import { OPTIONAL_KINDS, type OptionalKind, type QuietHours } from "./alerts";
 import type { Grant } from "./oauth";
 import { CO2_LIMIT_RANGE, type SampleRow, type StoredDevice } from "./records";
 import type { Device, Reading } from "./switchbot";
@@ -137,6 +137,8 @@ export type RecordingState = {
   co2Limit: number;
   /** 知らせない時間 */
   quiet: QuietHours;
+  /** 最初の知らせのほかに、使う段階 */
+  alertKinds: readonly OptionalKind[];
   /** 知らせの送り先のホスト。URL には秘密が入るので、画面には出さない */
   notifyHost: string | undefined;
   hasAlertToken: boolean;
@@ -203,7 +205,7 @@ function notifySection({ notifyHost, hasAlertToken }: RecordingState): string {
 ${button("/notify/test", "試しに送る")}
 ${button("/notify/delete", "送り先を消す")}`;
   return `<h3>知らせを受け取る (使わなくてもよい)</h3>
-<p>目安を 10 分続けて超えたら、決めた送り先に 1 度送る。100 ppm 下がるまでは繰り返さない。</p>
+<p>目安を 10 分続けて超えたら、決めた送り先に送る。同じ内容は、目安より 100 ppm 下がるまで繰り返さない。</p>
 ${destination}
 <form method="post" action="/notify">
 <p><input type="url" name="url" required placeholder="https://" aria-label="送り先の URL" autocomplete="off">
@@ -219,9 +221,15 @@ ${hasAlertToken ? button("/alerts/token/delete", "鍵を消す") : ""}
 </details>`;
 }
 
+const KIND_LABELS: Record<OptionalKind, string> = {
+  very_high: "目安を 1,000 ppm 上回ったら、かなり高いと知らせる",
+  still_high: "知らせて 30 分たっても下がっていなければ、もう 1 度知らせる",
+  cleared: "下がったら、窓を閉めてよいと知らせる",
+};
+
 /** CO2 を測っている部屋の目安と知らせ。まだ CO2 の記録がなければ出さない */
 function co2LimitSection(recording: RecordingState): string {
-  const { devices, co2Limit, quiet } = recording;
+  const { devices, co2Limit, quiet, alertKinds } = recording;
   const measured = devices.filter(({ latest }) => latest !== undefined && latest.co2 !== null);
   if (measured.length === 0) return "";
   const rooms = new Map(
@@ -242,6 +250,10 @@ ${[...rooms].map(([id, device]) => row(device.room ?? "", `room:${id}`, device.c
 <p>知らせない時間:
 <input type="time" name="quiet_from" value="${quiet?.from ?? ""}" aria-label="知らせない時間の始まり"> から
 <input type="time" name="quiet_to" value="${quiet?.to ?? ""}" aria-label="知らせない時間の終わり"> まで (両方を空にすると、いつでも知らせる)</p>
+<p>目安を超えたときの知らせのほかに:</p>
+<ul>
+${OPTIONAL_KINDS.map((kind) => `<li><label><input type="checkbox" name="kind:${kind}" ${alertKinds.includes(kind) ? "checked" : ""}> ${KIND_LABELS[kind]}</label></li>`).join("\n")}
+</ul>
 <p><button>目安と知らせを保存する</button></p>
 </form>
 ${notifySection(recording)}`;

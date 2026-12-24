@@ -1,5 +1,11 @@
 import { DurableObject } from "cloudflare:workers";
-import { isAlertToken, issueAlertToken, roomAlerts, sendNotification } from "./alerts";
+import {
+  isAlertToken,
+  issueAlertToken,
+  OPTIONAL_KINDS,
+  sendNotification,
+  updateAlerts,
+} from "./alerts";
 import { type Config, type Env, readConfig } from "./config";
 import {
   alertTokenPage,
@@ -30,6 +36,7 @@ import {
   CO2_LIMIT_RANGE,
   RECORD_TABLES,
   Records,
+  ROOM_ALERTS_TABLE,
   ROOM_TABLES,
 } from "./records";
 import { CLEAR_COOKIE, hasSession, passwordMatches, sessionCookie } from "./session";
@@ -59,6 +66,7 @@ const MIGRATIONS = [
   ROOM_TABLES,
   CO2_LIMIT_AND_ROOM_BACKFILL,
   ALERT_COLUMNS,
+  ROOM_ALERTS_TABLE,
 ];
 
 const FAILURE_WINDOW_MS = 15 * 60 * 1000;
@@ -132,8 +140,15 @@ export class Home extends DurableObject<Env> {
       }
       return Response.json(
         {
-          rooms: roomAlerts(this.#records, Date.now()).map(
-            ({ room, co2, limit, alert, message }) => ({ room, co2, limit, alert, message }),
+          rooms: updateAlerts(this.#records, Date.now()).map(
+            ({ room, co2, limit, alert, event }) => ({
+              room,
+              co2,
+              limit,
+              alert,
+              event: event?.id ?? "",
+              message: event?.message ?? "",
+            }),
           ),
         },
         { headers: { "cache-control": "no-store" } },
@@ -218,21 +233,20 @@ export class Home extends DurableObject<Env> {
     await this.#notify();
   }
 
-  /** まだ送っていない知らせを、決めた送り先に送る。送り先がなければ何もしない */
+  /** 知らせの段階を進め、まだ送っていないものを、決めた送り先に送る。送り先がなければ送らない */
   async #notify() {
+    const alerts = updateAlerts(this.#records, Date.now());
     const url = this.#records.setting("notify_url");
     if (url === undefined) return;
-    const pending = roomAlerts(this.#records, Date.now()).filter(
-      ({ alert, sent }) => alert && !sent,
-    );
     await Promise.all(
-      pending.map(async ({ key, message }) => {
+      alerts.map(async ({ key, event }) => {
+        if (event === null || event.sent) return;
         // 送っているあいだに次の値が届いても重ならないよう、先に印を付ける
-        this.#records.markNotified(key, true);
+        this.#records.markSent(key, event.kind, true);
         try {
-          await sendNotification(url, message);
+          await sendNotification(url, event.message);
         } catch (error) {
-          this.#records.markNotified(key, false);
+          this.#records.markSent(key, event.kind, false);
           console.error("知らせを送れなかった", error);
         }
       }),
@@ -400,6 +414,7 @@ export class Home extends DurableObject<Env> {
       ),
     );
     this.#records.setQuietHours(from === "" ? null : { from, to });
+    this.#records.setAlertKinds(OPTIONAL_KINDS.filter((kind) => form.has(`kind:${kind}`)));
     return redirectHome();
   }
 
@@ -412,6 +427,7 @@ export class Home extends DurableObject<Env> {
       devices: this.#sensors(),
       co2Limit: this.#records.co2Limit(),
       quiet: this.#records.quietHours(),
+      alertKinds: this.#records.alertKinds(),
       notifyHost: URL.parse(this.#records.setting("notify_url") ?? "")?.host,
       hasAlertToken: this.#records.setting("alert_token") !== undefined,
       now: Date.now(),

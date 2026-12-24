@@ -2,7 +2,7 @@ import { reset, runDurableObjectAlarm, runInDurableObject } from "cloudflare:tes
 import { env } from "cloudflare:workers";
 import { createHmac } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { isQuiet, notifyRequest, roomAlerts } from "../src/alerts";
+import { isQuiet, notifyRequest, type OptionalKind, updateAlerts } from "../src/alerts";
 import { readConfig } from "../src/config";
 import { Records } from "../src/records";
 import { signedHeaders } from "../src/switchbot";
@@ -358,6 +358,7 @@ describe("記録", () => {
           co2: 1200,
           limit: 1000,
           alert: true,
+          event: `high-${T0 + 16 * MINUTE}`,
           message: "2 階<i>の二酸化炭素が 1200 ppm です。換気してください。",
         },
       ],
@@ -437,11 +438,14 @@ describe("記録", () => {
     await runDurableObjectAlarm(home());
     expect(sent).toHaveLength(2);
 
-    // 下がってからもう一度超えれば、また送る
+    // 下がったら送り、もう一度超えれば、また送る
     await co2At(20, 850);
+    await vi.waitFor(() => expect(sent).toHaveLength(3));
+    expect(sent[2]).toContain("850 ppm まで下がりました");
     await co2At(21, 1100);
     await co2At(32, 1100);
-    await vi.waitFor(() => expect(sent).toHaveLength(3));
+    await vi.waitFor(() => expect(sent).toHaveLength(4));
+    expect(sent[3]).toContain("1100 ppm です。換気してください");
   });
 
   it("部屋を決めていない機器も知らせ、同じ部屋に何台もあれば 1 度だけにする", async () => {
@@ -460,14 +464,14 @@ describe("記録", () => {
         }
       };
       const pending = (minutes: number) =>
-        roomAlerts(records, T0 + minutes * MINUTE)
-          .filter(({ alert, sent }) => alert && !sent)
+        updateAlerts(records, T0 + minutes * MINUTE)
+          .filter(({ event }) => event?.sent === false)
           .map(({ key, room, co2 }) => ({ key, room, co2 }));
       put(0, { A: 1100, B: 1200, C: 900 });
       put(5, { C: 1500 });
       put(12, { A: 1100, B: 1200 });
       const first = pending(12);
-      for (const { key } of first) records.markNotified(key, true);
+      for (const { key } of first) records.markSent(key, "high", true);
       // あとから同じ部屋の別の 1 台も超えたが、もう知らせてある
       put(20, { A: 1150, B: 1250, C: 1600 });
       return { first, second: pending(20) };
@@ -479,6 +483,152 @@ describe("記録", () => {
       ],
       second: [],
     });
+  });
+
+  /** 1 台の値を順に入れ、その時刻に新しく出た知らせを [分, 段階] で返す。null は値が届かないとき */
+  const play = (steps: [number, number | null][], kinds?: OptionalKind[]) =>
+    runInDurableObject(home(), (_, state) => {
+      const records = new Records(state.storage.sql);
+      records.setSetting("recording", "on");
+      if (kinds !== undefined) records.setAlertKinds(kinds);
+      records.saveDevices([
+        { id: "A", name: "机", room: "居間", roomId: "R9", type: "MeterPro(CO2)", cloud: true },
+      ]);
+      const seen = new Set<string>();
+      const events: [number, string][] = [];
+      for (const [minutes, co2] of steps) {
+        const now = T0 + minutes * MINUTE;
+        if (co2 !== null) records.addSample("A", { co2 }, now, "webhook");
+        const event = updateAlerts(records, now)[0]?.event;
+        if (event == null || seen.has(event.id)) continue;
+        seen.add(event.id);
+        events.push([minutes, event.kind]);
+      }
+      return events;
+    });
+
+  it("状態で内容を変え、同じ段階は、下がるまで繰り返さない", async () => {
+    const steps: [number, number][] = [
+      [0, 1500],
+      [10, 1600],
+      [20, 2100],
+      [25, 1700],
+      [30, 2200],
+      [45, 2190],
+      [50, 2180],
+      [70, 2300],
+      [90, 2300],
+      [95, 880],
+      [100, 1500],
+      [105, 1500],
+      [111, 1500],
+    ];
+    expect(await play(steps)).toEqual([
+      [10, "high"],
+      [20, "very_high"],
+      [50, "still_high"],
+      [95, "cleared"],
+      [111, "high"],
+    ]);
+    await reset();
+    expect(await play(steps, [])).toEqual([
+      [10, "high"],
+      [111, "high"],
+    ]);
+  });
+
+  it("はじめからかなり高ければ、そう知らせ、少し下がっても「高い」を重ねない", async () => {
+    expect(
+      await play([
+        [0, 2500],
+        [10, 2500],
+        [15, 1500],
+        [20, 2500],
+      ]),
+    ).toEqual([[10, "very_high"]]);
+  });
+
+  it("下がっている途中なら「まだ高い」は知らせず、止まったら知らせる", async () => {
+    expect(
+      await play([
+        [0, 1900],
+        [10, 1900],
+        [25, 1800],
+        [40, 1600],
+        [50, 1550],
+        [60, 1540],
+        [70, 1535],
+      ]),
+    ).toEqual([
+      [10, "high"],
+      [70, "still_high"],
+    ]);
+  });
+
+  it("記録が途切れても「下がった」とはせず、古くなった「下がった」は使わない", async () => {
+    expect(
+      await play([
+        [0, 1500],
+        [10, 1500],
+        [45, null],
+        [50, 1100],
+        [55, 850],
+      ]),
+    ).toEqual([
+      [10, "high"],
+      [55, "cleared"],
+    ]);
+    const after = await runInDurableObject(home(), (_, state) => {
+      const records = new Records(state.storage.sql);
+      return [70, 71].map((m) => updateAlerts(records, T0 + m * MINUTE)[0]?.event?.kind ?? null);
+    });
+    expect(after).toEqual(["cleared", null]);
+  });
+
+  it("目安を上げて超えなくなっても、知らせない時間に下がっても、「下がった」とは知らせない", async () => {
+    const result = await runInDurableObject(home(), (_, state) => {
+      const records = new Records(state.storage.sql);
+      records.setSetting("recording", "on");
+      records.saveDevices([
+        { id: "A", name: "机", room: "居間", roomId: "R9", type: "MeterPro(CO2)", cloud: true },
+      ]);
+      const kindAt = (minutes: number, co2?: number) => {
+        const now = T0 + minutes * MINUTE;
+        if (co2 !== undefined) records.addSample("A", { co2 }, now, "webhook");
+        return updateAlerts(records, now)[0]?.event?.kind ?? null;
+      };
+      const kinds = [kindAt(0, 1500), kindAt(10, 1500)];
+      records.setCo2Limits(1600, new Map());
+      kinds.push(kindAt(11));
+      records.setCo2Limits(1000, new Map());
+      kinds.push(kindAt(21, 1500));
+      records.setQuietHours({ from: "12:00", to: "13:00" });
+      kinds.push(kindAt(22), kindAt(30, 800));
+      records.setQuietHours(null);
+      kinds.push(kindAt(31));
+      return kinds;
+    });
+    expect(result).toEqual([null, "high", null, "high", null, null, null]);
+  });
+
+  it("使う段階を、設定の画面で決められる。はじめはすべて使う", async () => {
+    at(T0);
+    stubHome();
+    const cookie = await sessionOf(await login(PASSWORD));
+    await press("/recording/start", cookie);
+    const checked = async () => {
+      const html = await (await call("/", { headers: { cookie } })).text();
+      return [...html.matchAll(/name="kind:(\w+)" checked/g)].map(([, kind]) => kind);
+    };
+    expect(await checked()).toEqual(["very_high", "still_high", "cleared"]);
+    const body = new URLSearchParams({ all: "1000", "kind:cleared": "on" }).toString();
+    const saved = await call("/co2-limits", {
+      method: "POST",
+      body,
+      headers: { cookie, origin: URL_BASE, "content-length": String(body.length) },
+    });
+    expect(saved.status).toBe(303);
+    expect(await checked()).toEqual(["cleared"]);
   });
 
   it("送り方は、送り先の URL から見分ける", () => {

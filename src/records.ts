@@ -1,4 +1,11 @@
-import { nextOverSince, type QuietHours } from "./alerts";
+import {
+  type AlertKind,
+  type AlertState,
+  nextOverSince,
+  OPTIONAL_KINDS,
+  type OptionalKind,
+  type QuietHours,
+} from "./alerts";
 import type { Device, Reading } from "./switchbot";
 
 /*
@@ -82,11 +89,22 @@ DELETE FROM hourly
   WHERE room_id = '' AND device_id IN (SELECT id FROM devices WHERE room_id <> '');
 `;
 
-/** 知らせ。CO2 が目安を超え始めた時刻、そのうち送り終えたもの、部屋ごとに知らせるかどうか */
+/** 知らせ。CO2 が目安を超え始めた時刻と、部屋ごとに知らせるかどうか (co2_notified_since は、もう使わない) */
 export const ALERT_COLUMNS = `
 ALTER TABLE devices ADD COLUMN co2_over_since INTEGER;
 ALTER TABLE devices ADD COLUMN co2_notified_since INTEGER;
 ALTER TABLE rooms ADD COLUMN notify INTEGER NOT NULL DEFAULT 1;
+`;
+
+/** 部屋ごとの、知らせの段階。key は部屋の番号で、部屋を決めていなければ機器の番号 */
+export const ROOM_ALERTS_TABLE = `
+CREATE TABLE room_alerts (
+  key TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  at INTEGER NOT NULL,
+  said TEXT NOT NULL,
+  sent INTEGER NOT NULL
+) WITHOUT ROWID;
 `;
 
 const DEFAULT_QUIET_HOURS: QuietHours = { from: "22:00", to: "07:00" };
@@ -121,8 +139,6 @@ export type StoredDevice = {
   notify: number | null;
   /** CO2 が目安を超え始めた時刻。超えていなければ null */
   co2_over_since: number | null;
-  /** 送り終えた知らせの co2_over_since */
-  co2_notified_since: number | null;
   type: string;
   cloud: number;
   webhook_count: number;
@@ -230,10 +246,13 @@ export class Records {
       );
     }
     // 超えているかどうかを、新しい目安で見直す
-    for (const { id, co2_limit, co2_over_since: since } of this.devices()) {
+    for (const { id, room_id, co2_limit, co2_over_since: since } of this.devices()) {
       const latest = this.latest(id);
       if (latest === undefined || latest.co2 === null) continue;
-      this.#setOverSince(id, latest.co2 > (co2_limit ?? all) ? (since ?? latest.at) : null);
+      const over = latest.co2 > (co2_limit ?? all);
+      this.#setOverSince(id, over ? (since ?? latest.at) : null);
+      // 目安を上げただけなので、「下がった」とは知らせない
+      if (!over && since !== null) this.deleteAlertState(room_id || id);
     }
   }
 
@@ -241,13 +260,57 @@ export class Records {
     this.#sql.exec("UPDATE devices SET co2_over_since = ? WHERE id = ?", since, deviceId);
   }
 
-  /** 部屋 (部屋を決めていなければ機器) の知らせを、送り終えたもの (sent が false なら、まだのもの) にする */
-  markNotified(key: string, sent: boolean) {
+  alertState(key: string): AlertState | undefined {
+    const row = this.#sql
+      .exec<{ kind: AlertKind; at: number; said: string; sent: number }>(
+        "SELECT kind, at, said, sent FROM room_alerts WHERE key = ?",
+        key,
+      )
+      .toArray()[0];
+    return row && { ...row, said: JSON.parse(row.said) as AlertKind[], sent: row.sent === 1 };
+  }
+
+  saveAlertState(key: string, { kind, at, said, sent }: AlertState) {
     this.#sql.exec(
-      `UPDATE devices SET co2_notified_since = ${sent ? "co2_over_since" : "NULL"} WHERE room_id = ? OR (room_id = '' AND id = ?)`,
+      "INSERT OR REPLACE INTO room_alerts (key, kind, at, said, sent) VALUES (?, ?, ?, ?, ?)",
       key,
-      key,
+      kind,
+      at,
+      JSON.stringify(said),
+      sent ? 1 : 0,
     );
+  }
+
+  /** 段階が kind のままなら、送り終えたもの (sent が false なら、まだのもの) にする */
+  markSent(key: string, kind: AlertKind, sent: boolean) {
+    this.#sql.exec(
+      "UPDATE room_alerts SET sent = ? WHERE key = ? AND kind = ?",
+      sent ? 1 : 0,
+      key,
+      kind,
+    );
+  }
+
+  deleteAlertState(key: string) {
+    this.#sql.exec("DELETE FROM room_alerts WHERE key = ?", key);
+  }
+
+  /** keys にない部屋の段階を忘れる */
+  keepAlertStates(keys: string[]) {
+    this.#sql.exec(
+      "DELETE FROM room_alerts WHERE key NOT IN (SELECT value FROM json_each(?))",
+      JSON.stringify(keys),
+    );
+  }
+
+  /** 最初の知らせのほかに、使う段階。決めていなければ、すべて */
+  alertKinds(): readonly OptionalKind[] {
+    const stored = this.setting("alert_kinds");
+    return stored === undefined ? OPTIONAL_KINDS : (JSON.parse(stored) as OptionalKind[]);
+  }
+
+  setAlertKinds(kinds: OptionalKind[]) {
+    this.setSetting("alert_kinds", JSON.stringify(kinds));
   }
 
   deleteSetting(key: string) {
