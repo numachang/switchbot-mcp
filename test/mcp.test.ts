@@ -373,7 +373,9 @@ describe("MCP の道具", () => {
       return [devices[0]?.co2Limit, co2Above];
     };
     const set = (all: number, room: number | null) =>
-      inHome((sql) => new Records(sql).setCo2Limits(all, new Map([["R1", room]])));
+      inHome((sql) =>
+        new Records(sql).setCo2Limits(all, new Map([["R1", { limit: room, notify: true }]])),
+      );
     await set(1100, null);
     expect(await used()).toEqual([1100, { ppm: 1100, minutes: 20 }]);
     await set(1100, 1500);

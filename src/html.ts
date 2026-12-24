@@ -1,3 +1,4 @@
+import type { QuietHours } from "./alerts";
 import type { Grant } from "./oauth";
 import { CO2_LIMIT_RANGE, type SampleRow, type StoredDevice } from "./records";
 import type { Device, Reading } from "./switchbot";
@@ -134,6 +135,11 @@ export type RecordingState = {
   devices: { device: StoredDevice; latest: SampleRow | undefined }[];
   /** 全体の CO2 の目安 */
   co2Limit: number;
+  /** 知らせない時間 */
+  quiet: QuietHours;
+  /** 知らせの送り先のホスト。URL には秘密が入るので、画面には出さない */
+  notifyHost: string | undefined;
+  hasAlertToken: boolean;
   now: number;
 };
 
@@ -188,25 +194,57 @@ ${bodies.length === 0 ? "" : `<details><summary>最後に届いた Webhook の�
 ${button("/recording/stop", "記録を止める")}`;
 }
 
-/** CO2 を測っている部屋の目安。まだ CO2 の記録がなければ出さない */
-function co2LimitSection({ devices, co2Limit }: RecordingState): string {
+/** 知らせの受け取り方。どれも使わなくてよい */
+function notifySection({ notifyHost, hasAlertToken }: RecordingState): string {
+  const destination =
+    notifyHost === undefined
+      ? "<p>送り先は決めていない。</p>"
+      : `<p>送り先: <strong>${escapeHtml(notifyHost)}</strong></p>
+${button("/notify/test", "試しに送る")}
+${button("/notify/delete", "送り先を消す")}`;
+  return `<h3>知らせを受け取る (使わなくてもよい)</h3>
+<p>目安を 10 分続けて超えたら、決めた送り先に 1 度送る。100 ppm 下がるまでは繰り返さない。</p>
+${destination}
+<form method="post" action="/notify">
+<p><input type="url" name="url" required placeholder="https://" aria-label="送り先の URL" autocomplete="off">
+<button>${notifyHost === undefined ? "送り先を決める" : "送り先を変える"}</button></p>
+</form>
+<p>Discord、Slack、Google Chat の Webhook の URL か、ntfy の https://ntfy.sh/トピック名 を入れる。ntfy.sh のトピックは名前を知る人なら誰でも読めるので、推測されにくい名前にする。</p>
+<details><summary>家のスピーカーなどに話させる</summary>
+<p>家の中で動く仕組み (Home Assistant など) を持っている人向け。そこから聞きにくるための鍵を作る。鍵で読めるのは、部屋の名前、CO2 と目安、知らせの文だけ。${
+    hasAlertToken ? "鍵は作ってある。作り直すと、前の鍵は使えなくなる。" : ""
+  }</p>
+${button("/alerts/token", hasAlertToken ? "鍵を作り直す" : "鍵を作る")}
+${hasAlertToken ? button("/alerts/token/delete", "鍵を消す") : ""}
+</details>`;
+}
+
+/** CO2 を測っている部屋の目安と知らせ。まだ CO2 の記録がなければ出さない */
+function co2LimitSection(recording: RecordingState): string {
+  const { devices, co2Limit, quiet } = recording;
   const measured = devices.filter(({ latest }) => latest !== undefined && latest.co2 !== null);
   if (measured.length === 0) return "";
   const rooms = new Map(
     measured.flatMap(({ device }) => (device.room === null ? [] : [[device.room_id, device]])),
   );
-  const row = (label: string, name: string, value: number | null, extra: string) =>
+  const row = (label: string, name: string, value: number | null, extra: string, notify: string) =>
     `<tr><td><label for="${escapeHtml(name)}">${escapeHtml(label)}</label></td>
-<td><input id="${escapeHtml(name)}" name="${escapeHtml(name)}" type="number" min="${CO2_LIMIT_RANGE.min}" max="${CO2_LIMIT_RANGE.max}" value="${value ?? ""}" ${extra}> ppm</td></tr>`;
-  return `<h2>CO2 の目安</h2>
-<p>これを超えたら高いとみなす。AI の答えに使う。部屋の欄を空にすると、全体の目安に従う。</p>
+<td><input id="${escapeHtml(name)}" name="${escapeHtml(name)}" type="number" min="${CO2_LIMIT_RANGE.min}" max="${CO2_LIMIT_RANGE.max}" value="${value ?? ""}" ${extra}> ppm</td><td>${notify}</td></tr>`;
+  const notifyBox = (id: string, on: boolean) =>
+    `<label><input type="checkbox" name="${escapeHtml(`notify:${id}`)}" ${on ? "checked" : ""}> 知らせる</label>`;
+  return `<h2>CO2 の目安と知らせ</h2>
+<p>これを超えたら高いとみなす。AI の答えと、下の知らせ (使うときだけ) に使う。部屋の欄を空にすると、全体の目安に従う。</p>
 <form method="post" action="/co2-limits">
 <div class="scroll"><table><tbody>
-${row("全体", "all", co2Limit, "required")}
-${[...rooms].map(([id, device]) => row(device.room ?? "", `room:${id}`, device.co2_limit, `placeholder="${co2Limit}"`)).join("\n")}
+${row("全体", "all", co2Limit, "required", "")}
+${[...rooms].map(([id, device]) => row(device.room ?? "", `room:${id}`, device.co2_limit, `placeholder="${co2Limit}"`, notifyBox(id, device.notify !== 0))).join("\n")}
 </tbody></table></div>
-<p><button>目安を保存する</button></p>
-</form>`;
+<p>知らせない時間:
+<input type="time" name="quiet_from" value="${quiet?.from ?? ""}" aria-label="知らせない時間の始まり"> から
+<input type="time" name="quiet_to" value="${quiet?.to ?? ""}" aria-label="知らせない時間の終わり"> まで (両方を空にすると、いつでも知らせる)</p>
+<p><button>目安と知らせを保存する</button></p>
+</form>
+${notifySection(recording)}`;
 }
 
 function reportedText(reported: string | null): string {
@@ -244,6 +282,20 @@ ${
 <tbody>${rows.join("")}</tbody>
 </table></div>`
 }`;
+}
+
+export function messagePage(title: string, message: string): Response {
+  return page(title, `<p>${escapeHtml(message)}</p><p><a href="/">戻る</a></p>`);
+}
+
+export function alertTokenPage(url: string, token: string): Response {
+  return page(
+    "知らせの鍵",
+    `<p>この画面を閉じると、鍵はもう見られない。なくしたら作り直す。</p>
+<p>URL</p><pre>${escapeHtml(url)}</pre>
+<p>鍵</p><pre>${escapeHtml(token)}</pre>
+<p><a href="/">戻る</a></p>`,
+  );
 }
 
 export function homePage(

@@ -1,10 +1,13 @@
 import { DurableObject } from "cloudflare:workers";
+import { isAlertToken, issueAlertToken, roomAlerts, sendNotification } from "./alerts";
 import { type Config, type Env, readConfig } from "./config";
 import {
+  alertTokenPage,
   type DeviceRow,
   errorPage,
   homePage,
   loginPage,
+  messagePage,
   problemsPage,
   type WebhookState,
 } from "./html";
@@ -22,6 +25,7 @@ import {
   unauthorized,
 } from "./oauth";
 import {
+  ALERT_COLUMNS,
   CO2_LIMIT_AND_ROOM_BACKFILL,
   CO2_LIMIT_RANGE,
   RECORD_TABLES,
@@ -54,6 +58,7 @@ const MIGRATIONS = [
   OAUTH_TABLES,
   ROOM_TABLES,
   CO2_LIMIT_AND_ROOM_BACKFILL,
+  ALERT_COLUMNS,
 ];
 
 const FAILURE_WINDOW_MS = 15 * 60 * 1000;
@@ -121,6 +126,19 @@ export class Home extends DurableObject<Env> {
 
     if (isWebhookPath(pathname)) return this.#webhook(await request.text());
     if (pathname === "/mcp") return this.#mcp(request, origin);
+    if (pathname === "/alerts") {
+      if (!isAlertToken(this.#records, bearerToken(request))) {
+        return new Response(null, { status: 401 });
+      }
+      return Response.json(
+        {
+          rooms: roomAlerts(this.#records, Date.now()).map(
+            ({ room, co2, limit, alert, message }) => ({ room, co2, limit, alert, message }),
+          ),
+        },
+        { headers: { "cache-control": "no-store" } },
+      );
+    }
 
     const now = Date.now();
     const loggedIn = hasSession(config.adminPassword, request.headers.get("cookie"), now);
@@ -150,6 +168,18 @@ export class Home extends DurableObject<Env> {
         return redirectHome();
       case "/co2-limits":
         return this.#saveCo2Limits(new URLSearchParams(await request.text()));
+      case "/alerts/token/delete":
+        this.#records.deleteSetting("alert_token");
+        return redirectHome();
+      case "/notify":
+        return this.#saveNotifyUrl(new URLSearchParams(await request.text()).get("url") ?? "");
+      case "/notify/test":
+        return this.#testNotify();
+      case "/notify/delete":
+        this.#records.deleteSetting("notify_url");
+        return redirectHome();
+      case "/alerts/token":
+        return alertTokenPage(`${origin}/alerts`, issueAlertToken(this.#records));
       case "/clients/revoke":
         revokeGrant(this.#sql, new URLSearchParams(await request.text()).get("id") ?? "");
         return redirectHome();
@@ -185,6 +215,49 @@ export class Home extends DurableObject<Env> {
     const config = readConfig(this.env);
     if ("problems" in config) return;
     await this.#poll(credentialsOf(config));
+    await this.#notify();
+  }
+
+  /** まだ送っていない知らせを、決めた送り先に送る。送り先がなければ何もしない */
+  async #notify() {
+    const url = this.#records.setting("notify_url");
+    if (url === undefined) return;
+    const pending = roomAlerts(this.#records, Date.now()).filter(
+      ({ alert, sent }) => alert && !sent,
+    );
+    await Promise.all(
+      pending.map(async ({ key, message }) => {
+        // 送っているあいだに次の値が届いても重ならないよう、先に印を付ける
+        this.#records.markNotified(key, true);
+        try {
+          await sendNotification(url, message);
+        } catch (error) {
+          this.#records.markNotified(key, false);
+          console.error("知らせを送れなかった", error);
+        }
+      }),
+    );
+  }
+
+  #saveNotifyUrl(value: string): Response {
+    const url = URL.parse(value.trim());
+    if (url === null || url.protocol !== "https:") {
+      return errorPage("送り先は https:// で始まる URL にしてください。");
+    }
+    this.#records.setSetting("notify_url", url.href);
+    return redirectHome();
+  }
+
+  async #testNotify(): Promise<Response> {
+    const url = this.#records.setting("notify_url");
+    if (url === undefined) return redirectHome();
+    try {
+      await sendNotification(url, "switchbot-mcp からの試しの知らせです。");
+    } catch (error) {
+      console.error("試しの知らせを送れなかった", error);
+      return errorPage("送れなかった。送り先の URL を確かめてください。", 502);
+    }
+    return messagePage("送った", "送り先に届いているか確かめてください。");
   }
 
   async #poll(credentials: Credentials) {
@@ -234,7 +307,9 @@ export class Home extends DurableObject<Env> {
     if (device === undefined) return new Response("ok");
     const now = Date.now();
     this.#records.noteWebhook(device.id, body, now);
-    if (isSensor(device)) this.#records.addSample(device.id, event.reading, now, "webhook");
+    if (isSensor(device) && this.#records.addSample(device.id, event.reading, now, "webhook")) {
+      this.ctx.waitUntil(this.#notify());
+    }
     return new Response("ok");
   }
 
@@ -308,10 +383,23 @@ export class Home extends DurableObject<Env> {
     if (!valid(all) || !rooms.every(([, value]) => value === "" || valid(value))) {
       return errorPage(`CO2 の目安は ${min} から ${max} までの数にしてください。`);
     }
+    const [from = "", to = ""] = [form.get("quiet_from"), form.get("quiet_to")].map((v) => v ?? "");
+    const time = /^([01]\d|2[0-3]):[0-5]\d$/;
+    if (!(from === "" && to === "") && !(time.test(from) && time.test(to))) {
+      return errorPage(
+        "知らせない時間は、始まりと終わりの両方を入れるか、両方を空にしてください。",
+      );
+    }
     this.#records.setCo2Limits(
       Number(all),
-      new Map(rooms.map(([id, value]) => [id, value === "" ? null : Number(value)])),
+      new Map(
+        rooms.map(([id, value]) => [
+          id,
+          { limit: value === "" ? null : Number(value), notify: form.has(`notify:${id}`) },
+        ]),
+      ),
     );
+    this.#records.setQuietHours(from === "" ? null : { from, to });
     return redirectHome();
   }
 
@@ -323,6 +411,9 @@ export class Home extends DurableObject<Env> {
         webhook === undefined ? { registered: false } : (JSON.parse(webhook) as WebhookState),
       devices: this.#sensors(),
       co2Limit: this.#records.co2Limit(),
+      quiet: this.#records.quietHours(),
+      notifyHost: URL.parse(this.#records.setting("notify_url") ?? "")?.host,
+      hasAlertToken: this.#records.setting("alert_token") !== undefined,
       now: Date.now(),
     };
   }

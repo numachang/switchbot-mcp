@@ -2,6 +2,7 @@ import { reset, runDurableObjectAlarm, runInDurableObject } from "cloudflare:tes
 import { env } from "cloudflare:workers";
 import { createHmac } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { isQuiet, notifyRequest, roomAlerts } from "../src/alerts";
 import { readConfig } from "../src/config";
 import { Records } from "../src/records";
 import { signedHeaders } from "../src/switchbot";
@@ -123,8 +124,8 @@ describe("設定と署名", () => {
 describe("記録", () => {
   const HOOK = webhookPath("test-secret");
   const MINUTE = 60_000;
-  // 時の変わり目をまたがないよう、時刻を決めておく
-  const T0 = Date.UTC(2026, 11, 24, 3, 0, 0);
+  // 時の変わり目をまたがないよう、時刻を決めておく。alarm は本物の時計で動くので、過ぎない日にする
+  const T0 = Date.UTC(2099, 11, 24, 3, 0, 0);
   const OK = { statusCode: 100, body: {} };
   const status = (co2: number) => ({
     statusCode: 100,
@@ -308,6 +309,192 @@ describe("記録", () => {
     expect(await limits()).toEqual([1200, 1500]);
     await save({ all: "1300", "room:R1": "" });
     expect(await limits()).toEqual([1300, null]);
+  });
+
+  it("目安を 10 分続けて超えたら知らせ、100 ppm 下がるまで続け、知らせない時間と切った部屋では知らせない", async () => {
+    at(T0);
+    stubHome();
+    const cookie = await sessionOf(await login(PASSWORD));
+    await press("/recording/start", cookie);
+    const page = await (
+      await call("/alerts/token", {
+        method: "POST",
+        headers: { cookie, origin: URL_BASE, "content-length": "0" },
+      })
+    ).text();
+    const token = /sbalert_[\w-]+/.exec(page)?.[0] ?? "";
+    const read = (key = token) => call("/alerts", { headers: { authorization: `Bearer ${key}` } });
+    const alerting = async () => {
+      const { rooms } = (await (await read()).json()) as { rooms: { alert: boolean }[] };
+      return rooms.map(({ alert }) => alert);
+    };
+    const co2At = async (minutes: number, co2: number) => {
+      at(T0 + minutes * MINUTE);
+      await send({ deviceMac: "CO2A", CO2: co2 });
+    };
+    const save = async (values: Record<string, string>) => {
+      const body = new URLSearchParams({ all: "1000", "room:R1": "", ...values }).toString();
+      return call("/co2-limits", {
+        method: "POST",
+        body,
+        headers: { cookie, origin: URL_BASE, "content-length": String(body.length) },
+      });
+    };
+
+    expect((await call("/alerts")).status).toBe(401);
+    expect((await read("sbalert_x")).status).toBe(401);
+
+    await co2At(1, 1100);
+    expect(await alerting()).toEqual([false]);
+    await co2At(5, 990);
+    await co2At(6, 1200);
+    await co2At(15, 1200);
+    expect(await alerting()).toEqual([false]);
+    at(T0 + 16 * MINUTE);
+    expect(await (await read()).json()).toEqual({
+      rooms: [
+        {
+          room: "2 階<i>",
+          co2: 1200,
+          limit: 1000,
+          alert: true,
+          message: "2 階<i>の二酸化炭素が 1200 ppm です。換気してください。",
+        },
+      ],
+    });
+    await co2At(17, 950);
+    expect(await alerting()).toEqual([true]);
+
+    // T0 は日本時間の 12:00
+    const on = { "notify:R1": "on" };
+    expect((await save({ ...on, quiet_from: "12:00", quiet_to: "13:00" })).status).toBe(303);
+    await co2At(18, 1200);
+    at(T0 + 30 * MINUTE);
+    expect(await alerting()).toEqual([false]);
+    await save({ ...on, quiet_from: "", quiet_to: "" });
+    expect(await alerting()).toEqual([true]);
+    await save({ quiet_from: "", quiet_to: "" });
+    expect(await alerting()).toEqual([false]);
+    expect((await save({ ...on, quiet_from: "12:00", quiet_to: "" })).status).toBe(400);
+
+    // 目安を上げれば止まる。記録が途切れても止まる
+    await save({ ...on, quiet_from: "", quiet_to: "", "room:R1": "1500" });
+    expect(await alerting()).toEqual([false]);
+    await save({ ...on, quiet_from: "", quiet_to: "" });
+    at(T0 + 45 * MINUTE);
+    expect(await alerting()).toEqual([true]);
+    at(T0 + 49 * MINUTE);
+    expect(await alerting()).toEqual([false]);
+  });
+
+  it("送り先がなければ送らず、決めれば 1 度だけ送り、失敗したら次に送り直す。URL は画面に出さない", async () => {
+    at(T0);
+    const mock = stubHome();
+    const cookie = await sessionOf(await login(PASSWORD));
+    await press("/recording/start", cookie);
+    const url = "https://discord.com/api/webhooks/1/secret-part";
+    const setUrl = (value: string) => {
+      const body = new URLSearchParams({ url: value }).toString();
+      return call("/notify", {
+        method: "POST",
+        body,
+        headers: { cookie, origin: URL_BASE, "content-length": String(body.length) },
+      });
+    };
+    const co2At = async (minutes: number, co2: number) => {
+      at(T0 + minutes * MINUTE);
+      await send({ deviceMac: "CO2A", CO2: co2 });
+    };
+    let status = 204;
+    const sent: string[] = [];
+    const passThrough = mock.getMockImplementation() as (input: string) => Promise<Response>;
+    vi.stubGlobal("fetch", async (input: string, init?: RequestInit) => {
+      if (input !== url) return passThrough(input);
+      sent.push(String(init?.body));
+      return new Response(null, { status });
+    });
+
+    await co2At(1, 1200);
+    await co2At(12, 1210);
+    expect(sent).toEqual([]);
+
+    expect((await setUrl("http://example.com/x")).status).toBe(400);
+    expect((await setUrl(url)).status).toBe(303);
+    const html = await (await call("/", { headers: { cookie } })).text();
+    expect(html).toContain("discord.com");
+    expect(html).not.toContain("secret-part");
+
+    status = 500;
+    await co2At(13, 1220);
+    await vi.waitFor(() => expect(sent).toHaveLength(1));
+    status = 204;
+    await co2At(14, 1230);
+    await vi.waitFor(() => expect(sent).toHaveLength(2));
+    expect(JSON.parse(sent[1] as string)).toEqual({
+      content: "2 階<i>の二酸化炭素が 1230 ppm です。換気してください。",
+    });
+    await co2At(15, 1300);
+    await runDurableObjectAlarm(home());
+    expect(sent).toHaveLength(2);
+
+    // 下がってからもう一度超えれば、また送る
+    await co2At(20, 850);
+    await co2At(21, 1100);
+    await co2At(32, 1100);
+    await vi.waitFor(() => expect(sent).toHaveLength(3));
+  });
+
+  it("部屋を決めていない機器も知らせ、同じ部屋に何台もあれば 1 度だけにする", async () => {
+    const result = await runInDurableObject(home(), (_, state) => {
+      const records = new Records(state.storage.sql);
+      records.setSetting("recording", "on");
+      const device = { type: "MeterPro(CO2)", cloud: true };
+      records.saveDevices([
+        { ...device, id: "A", name: "机の上", room: null, roomId: "" },
+        { ...device, id: "B", name: "棚", room: "居間", roomId: "R9" },
+        { ...device, id: "C", name: "窓", room: "居間", roomId: "R9" },
+      ]);
+      const put = (minutes: number, values: Record<string, number>) => {
+        for (const [id, co2] of Object.entries(values)) {
+          records.addSample(id, { co2 }, T0 + minutes * MINUTE, "webhook");
+        }
+      };
+      const pending = (minutes: number) =>
+        roomAlerts(records, T0 + minutes * MINUTE)
+          .filter(({ alert, sent }) => alert && !sent)
+          .map(({ key, room, co2 }) => ({ key, room, co2 }));
+      put(0, { A: 1100, B: 1200, C: 900 });
+      put(5, { C: 1500 });
+      put(12, { A: 1100, B: 1200 });
+      const first = pending(12);
+      for (const { key } of first) records.markNotified(key, true);
+      // あとから同じ部屋の別の 1 台も超えたが、もう知らせてある
+      put(20, { A: 1150, B: 1250, C: 1600 });
+      return { first, second: pending(20) };
+    });
+    expect(result).toEqual({
+      first: [
+        { key: "A", room: "机の上", co2: 1100 },
+        { key: "R9", room: "居間", co2: 1200 },
+      ],
+      second: [],
+    });
+  });
+
+  it("送り方は、送り先の URL から見分ける", () => {
+    expect(notifyRequest("https://ntfy.sh/topic", "本文").body).toBe("本文");
+    expect(notifyRequest("https://hooks.slack.com/services/x", "本文").body).toBe(
+      '{"text":"本文"}',
+    );
+  });
+
+  it("知らせない時間は、日をまたいでも数えられる", () => {
+    const jst = (time: string) => Date.parse(`2026-12-24T${time}:00+09:00`);
+    const night = { from: "22:00", to: "07:00" };
+    expect(
+      ["21:59", "22:00", "03:00", "06:59", "07:00"].map((t) => isQuiet(night, jst(t))),
+    ).toEqual([false, true, true, true, false]);
+    expect(isQuiet(null, jst("03:00"))).toBe(false);
   });
 
   it("Webhook のパスが違えば 404、形が違えば 400", async () => {

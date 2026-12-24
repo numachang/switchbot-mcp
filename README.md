@@ -2,7 +2,7 @@
 
 SwitchBot の温湿度計と CO2 センサーの値を、AI エージェント (Muse、Claude など MCP のクライアント) から聞けるようにするサーバー。自分の Cloudflare (Workers) の無料プランで動かす。SwitchBot の公式のものではない。
 
-**作りかけ。** いま動くのは、値の記録と、AI から今の値と過去の値を読むところまで。換気の見積もりや知らせはこれから作る。何をどう作るかは [docs/design.md](docs/design.md)。
+**作りかけ。** いま動くのは、値の記録と、AI から今の値と過去の値を読むところまで。換気の見積もりはこれから作る。何をどう作るかは [docs/design.md](docs/design.md)。
 
 手元の PC から機器を操作したいなら、SwitchBot 公式の [switchbot-openapi-cli](https://github.com/OpenWonderLabs/switchbot-openapi-cli) が向く。
 
@@ -39,6 +39,12 @@ npm run setup
 CO2 が高いかどうかは、設定の画面の「CO2 の目安」と比べる。全体と部屋ごとに決められる (はじめは 1,000 ppm)。
 
 機器と部屋の名前と記録は、つないだ AI のサービスに渡る。CO2 の動きからは、在宅や就寝の時間が分かることがある。
+
+### 知らせを受け取る (使わなくてもよい)
+
+CO2 が目安を 10 分続けて超えたら知らせる。設定の画面で、Discord、Slack、Google Chat の Webhook の URL か、ntfy の URL を入れる。何も入れなければ、何も送らない。
+
+家で Home Assistant などを動かしているなら、`GET /alerts` を聞きにこさせて、スピーカーに話させることもできる。鍵は設定の画面で作る。
 
 ### ボタンで入れる
 

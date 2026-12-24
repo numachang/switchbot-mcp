@@ -1,3 +1,4 @@
+import { nextOverSince, type QuietHours } from "./alerts";
 import type { Device, Reading } from "./switchbot";
 
 /*
@@ -81,6 +82,15 @@ DELETE FROM hourly
   WHERE room_id = '' AND device_id IN (SELECT id FROM devices WHERE room_id <> '');
 `;
 
+/** 知らせ。CO2 が目安を超え始めた時刻、そのうち送り終えたもの、部屋ごとに知らせるかどうか */
+export const ALERT_COLUMNS = `
+ALTER TABLE devices ADD COLUMN co2_over_since INTEGER;
+ALTER TABLE devices ADD COLUMN co2_notified_since INTEGER;
+ALTER TABLE rooms ADD COLUMN notify INTEGER NOT NULL DEFAULT 1;
+`;
+
+const DEFAULT_QUIET_HOURS: QuietHours = { from: "22:00", to: "07:00" };
+
 /** 決めていないときの CO2 の目安 (ppm) と、決められる範囲 */
 export const DEFAULT_CO2_LIMIT = 1000;
 export const CO2_LIMIT_RANGE = { min: 500, max: 5000 } as const;
@@ -107,6 +117,12 @@ export type StoredDevice = {
   room_id: string;
   /** 部屋で決めた CO2 の目安。なければ null */
   co2_limit: number | null;
+  /** 部屋で知らせるか (0 なら知らせない)。部屋がなければ null で、知らせる */
+  notify: number | null;
+  /** CO2 が目安を超え始めた時刻。超えていなければ null */
+  co2_over_since: number | null;
+  /** 送り終えた知らせの co2_over_since */
+  co2_notified_since: number | null;
   type: string;
   cloud: number;
   webhook_count: number;
@@ -173,7 +189,8 @@ export class Records {
       this.#sql.exec(
         `INSERT INTO devices (id, name, room_id, type, cloud) VALUES (?, ?, ?, ?, ?)
          ON CONFLICT (id) DO UPDATE SET name = excluded.name, room_id = excluded.room_id,
-           type = excluded.type, cloud = excluded.cloud
+           type = excluded.type, cloud = excluded.cloud,
+           co2_over_since = CASE WHEN room_id = excluded.room_id THEN co2_over_since END
          WHERE (name, room_id, type, cloud) IS NOT
            (excluded.name, excluded.room_id, excluded.type, excluded.cloud)`,
         id,
@@ -192,7 +209,7 @@ export class Records {
   devices(): StoredDevice[] {
     return this.#sql
       .exec<StoredDevice>(
-        "SELECT devices.*, rooms.name AS room, co2_limit FROM devices LEFT JOIN rooms ON rooms.id = room_id",
+        "SELECT devices.*, rooms.name AS room, co2_limit, notify FROM devices LEFT JOIN rooms ON rooms.id = room_id",
       )
       .toArray();
   }
@@ -202,11 +219,48 @@ export class Records {
     return Number(this.setting("co2_limit") ?? DEFAULT_CO2_LIMIT);
   }
 
-  setCo2Limits(all: number, rooms: Map<string, number | null>) {
+  setCo2Limits(all: number, rooms: Map<string, { limit: number | null; notify: boolean }>) {
     this.setSetting("co2_limit", String(all));
-    for (const [id, limit] of rooms) {
-      this.#sql.exec("UPDATE rooms SET co2_limit = ? WHERE id = ?", limit, id);
+    for (const [id, { limit, notify }] of rooms) {
+      this.#sql.exec(
+        "UPDATE rooms SET co2_limit = ?, notify = ? WHERE id = ?",
+        limit,
+        notify ? 1 : 0,
+        id,
+      );
     }
+    // 超えているかどうかを、新しい目安で見直す
+    for (const { id, co2_limit, co2_over_since: since } of this.devices()) {
+      const latest = this.latest(id);
+      if (latest === undefined || latest.co2 === null) continue;
+      this.#setOverSince(id, latest.co2 > (co2_limit ?? all) ? (since ?? latest.at) : null);
+    }
+  }
+
+  #setOverSince(deviceId: string, since: number | null) {
+    this.#sql.exec("UPDATE devices SET co2_over_since = ? WHERE id = ?", since, deviceId);
+  }
+
+  /** 部屋 (部屋を決めていなければ機器) の知らせを、送り終えたもの (sent が false なら、まだのもの) にする */
+  markNotified(key: string, sent: boolean) {
+    this.#sql.exec(
+      `UPDATE devices SET co2_notified_since = ${sent ? "co2_over_since" : "NULL"} WHERE room_id = ? OR (room_id = '' AND id = ?)`,
+      key,
+      key,
+    );
+  }
+
+  deleteSetting(key: string) {
+    this.#sql.exec("DELETE FROM settings WHERE key = ?", key);
+  }
+
+  quietHours(): QuietHours {
+    const stored = this.setting("quiet_hours");
+    return stored === undefined ? DEFAULT_QUIET_HOURS : (JSON.parse(stored) as QuietHours);
+  }
+
+  setQuietHours(quiet: QuietHours) {
+    this.setSetting("quiet_hours", JSON.stringify(quiet));
   }
 
   /** その名前の部屋の番号 (消して作り直した部屋は、同じ名前で番号が違う) */
@@ -241,10 +295,13 @@ export class Records {
     const values = METRICS.map((metric) => [metric, value(metric)] as const);
     if (values.every(([, v]) => v === null)) return false;
 
-    const roomId =
-      this.#sql
-        .exec<{ room_id: string }>("SELECT room_id FROM devices WHERE id = ?", deviceId)
-        .toArray()[0]?.room_id ?? "";
+    const device = this.#sql
+      .exec<Pick<StoredDevice, "room_id" | "co2_limit" | "co2_over_since">>(
+        "SELECT room_id, co2_limit, co2_over_since FROM devices LEFT JOIN rooms ON rooms.id = room_id WHERE devices.id = ?",
+        deviceId,
+      )
+      .toArray()[0];
+    const roomId = device?.room_id ?? "";
     const at = Math.floor(now / MINUTE_MS) * MINUTE_MS;
     const inserted = this.#sql
       .exec(
@@ -260,6 +317,13 @@ export class Records {
       )
       .toArray();
     if (inserted.length === 0) return false;
+
+    const co2 = value("co2");
+    if (device !== undefined && co2 !== null) {
+      const limit = device.co2_limit ?? this.co2Limit();
+      const since = nextOverSince(device.co2_over_since, { at, co2, limit });
+      if (since !== device.co2_over_since) this.#setOverSince(deviceId, since);
+    }
 
     const hour = Math.floor(now / HOUR_MS) * HOUR_MS;
     for (const [metric, v] of values) {
