@@ -439,9 +439,9 @@ describe("記録", () => {
     expect(sent).toHaveLength(2);
 
     // 下がったら送り、もう一度超えれば、また送る
-    await co2At(20, 850);
+    await co2At(20, 660);
     await vi.waitFor(() => expect(sent).toHaveLength(3));
-    expect(sent[2]).toContain("850 ppm まで下がりました");
+    expect(sent[2]).toContain("660 ppm まで下がりました");
     await co2At(21, 1100);
     await co2At(32, 1100);
     await vi.waitFor(() => expect(sent).toHaveLength(4));
@@ -486,11 +486,17 @@ describe("記録", () => {
   });
 
   /** 1 台の値を順に入れ、その時刻に新しく出た知らせを [分, 段階] で返す。null は値が届かないとき */
-  const play = (steps: [number, number | null][], kinds?: OptionalKind[]) =>
+  const play = (
+    steps: [number, number | null][],
+    kinds?: OptionalKind[],
+    { limit = 1000, close = null }: { limit?: number; close?: number | null } = {},
+  ) =>
     runInDurableObject(home(), (_, state) => {
       const records = new Records(state.storage.sql);
       records.setSetting("recording", "on");
       if (kinds !== undefined) records.setAlertKinds(kinds);
+      records.setSetting("co2_limit", String(limit));
+      records.setCloseLevel(close);
       records.saveDevices([
         { id: "A", name: "机", room: "居間", roomId: "R9", type: "MeterPro(CO2)", cloud: true },
       ]);
@@ -518,7 +524,7 @@ describe("記録", () => {
       [50, 2180],
       [70, 2300],
       [90, 2300],
-      [95, 880],
+      [95, 660],
       [100, 1500],
       [105, 1500],
       [111, 1500],
@@ -565,6 +571,80 @@ describe("記録", () => {
     ]);
   });
 
+  it("目安を下回っただけでは「閉めてよい」とせず、閉めてもしばらくもつ値まで待つ。値は決められる", async () => {
+    const steps: [number, number][] = [
+      [0, 1800],
+      [10, 1800],
+      [20, 1500],
+      [30, 1390],
+      [40, 1200],
+      [50, 1050],
+      [60, 1000],
+    ];
+    const at1500 = (close: number | null) => play(steps, undefined, { limit: 1500, close });
+    expect(await at1500(null)).toEqual([
+      [10, "high"],
+      [60, "cleared"],
+    ]);
+    await reset();
+    expect(await at1500(1200)).toEqual([
+      [10, "high"],
+      [40, "cleared"],
+    ]);
+    await reset();
+    // 目安より高い値を決めても、目安を下回るまでは言わない
+    expect(await at1500(3000)).toEqual([
+      [10, "high"],
+      [30, "cleared"],
+    ]);
+  });
+
+  it("閉めてよい値まで下がらずに止まったら、1 度だけそう知らせる", async () => {
+    expect(
+      await play(
+        [
+          [0, 1800],
+          [10, 1800],
+          [20, 1390],
+          [30, 1250],
+          [40, 1160],
+          [50, 1150],
+          [60, 1145],
+          [70, 1145],
+          [80, 1140],
+          [90, 990],
+        ],
+        undefined,
+        { limit: 1500 },
+      ),
+    ).toEqual([
+      [10, "high"],
+      [60, "settled"],
+    ]);
+  });
+
+  it("下回ったあとに上がり始めたら、もう閉めたとみなし、また超えたらはじめから知らせる", async () => {
+    expect(
+      await play(
+        [
+          [0, 1800],
+          [10, 1800],
+          [20, 1390],
+          [30, 1300],
+          [40, 1360],
+          [60, 1360],
+          [70, 1550],
+          [81, 1600],
+        ],
+        undefined,
+        { limit: 1500 },
+      ),
+    ).toEqual([
+      [10, "high"],
+      [81, "high"],
+    ]);
+  });
+
   it("記録が途切れても「下がった」とはせず、古くなった「下がった」は使わない", async () => {
     expect(
       await play([
@@ -572,7 +652,7 @@ describe("記録", () => {
         [10, 1500],
         [45, null],
         [50, 1100],
-        [55, 850],
+        [55, 660],
       ]),
     ).toEqual([
       [10, "high"],
@@ -621,14 +701,19 @@ describe("記録", () => {
       return [...html.matchAll(/name="kind:(\w+)" checked/g)].map(([, kind]) => kind);
     };
     expect(await checked()).toEqual(["very_high", "still_high", "cleared"]);
-    const body = new URLSearchParams({ all: "1000", "kind:cleared": "on" }).toString();
-    const saved = await call("/co2-limits", {
-      method: "POST",
-      body,
-      headers: { cookie, origin: URL_BASE, "content-length": String(body.length) },
-    });
-    expect(saved.status).toBe(303);
+    const save = async (values: Record<string, string>) => {
+      const body = new URLSearchParams({ all: "1000", ...values }).toString();
+      const headers = { cookie, origin: URL_BASE, "content-length": String(body.length) };
+      return (await call("/co2-limits", { method: "POST", body, headers })).status;
+    };
+    expect(await save({ "kind:cleared": "on", close: "800" })).toBe(303);
     expect(await checked()).toEqual(["cleared"]);
+    const closeLevel = () =>
+      runInDurableObject(home(), (_, state) => new Records(state.storage.sql).closeLevel());
+    expect(await closeLevel()).toBe(800);
+    expect(await save({ close: "10" })).toBe(400);
+    expect(await save({ close: "" })).toBe(303);
+    expect(await closeLevel()).toBeUndefined();
   });
 
   it("送り方は、送り先の URL から見分ける", () => {

@@ -139,6 +139,8 @@ export type RecordingState = {
   quiet: QuietHours;
   /** 最初の知らせのほかに、使う段階 */
   alertKinds: readonly OptionalKind[];
+  /** 窓を閉めてよい CO2 の値。決めていなければ undefined */
+  closeLevel: number | undefined;
   /** 知らせの送り先のホスト。URL には秘密が入るので、画面には出さない */
   notifyHost: string | undefined;
   hasAlertToken: boolean;
@@ -224,12 +226,12 @@ ${hasAlertToken ? button("/alerts/token/delete", "鍵を消す") : ""}
 const KIND_LABELS: Record<OptionalKind, string> = {
   very_high: "目安を 1,000 ppm 上回ったら、かなり高いと知らせる",
   still_high: "知らせて 30 分たっても下がっていなければ、もう 1 度知らせる",
-  cleared: "下がったら、窓を閉めてよいと知らせる",
+  cleared: "下がるか、下げ止まったら、窓を閉めてよいと知らせる",
 };
 
 /** CO2 を測っている部屋の目安と知らせ。まだ CO2 の記録がなければ出さない */
 function co2LimitSection(recording: RecordingState): string {
-  const { devices, co2Limit, quiet, alertKinds } = recording;
+  const { devices, co2Limit, quiet, alertKinds, closeLevel } = recording;
   const measured = devices.filter(({ latest }) => latest !== undefined && latest.co2 !== null);
   if (measured.length === 0) return "";
   const rooms = new Map(
@@ -254,6 +256,7 @@ ${[...rooms].map(([id, device]) => row(device.room ?? "", `room:${id}`, device.c
 <ul>
 ${OPTIONAL_KINDS.map((kind) => `<li><label><input type="checkbox" name="kind:${kind}" ${alertKinds.includes(kind) ? "checked" : ""}> ${KIND_LABELS[kind]}</label></li>`).join("\n")}
 </ul>
+<p><label>窓を閉めてよい値: <input name="close" type="number" min="${CO2_LIMIT_RANGE.min}" max="${CO2_LIMIT_RANGE.max}" value="${closeLevel ?? ""}"> ppm</label> (空にすると、目安の 3 分の 2。目安に近いと、閉めてすぐにまた超える)</p>
 <p><button>目安と知らせを保存する</button></p>
 </form>
 ${notifySection(recording)}`;

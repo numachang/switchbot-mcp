@@ -31,6 +31,7 @@ import {
   unauthorized,
 } from "./oauth";
 import {
+  ALERT_BELOW_COLUMN,
   ALERT_COLUMNS,
   CO2_LIMIT_AND_ROOM_BACKFILL,
   CO2_LIMIT_RANGE,
@@ -67,6 +68,7 @@ const MIGRATIONS = [
   CO2_LIMIT_AND_ROOM_BACKFILL,
   ALERT_COLUMNS,
   ROOM_ALERTS_TABLE,
+  ALERT_BELOW_COLUMN,
 ];
 
 const FAILURE_WINDOW_MS = 15 * 60 * 1000;
@@ -394,7 +396,8 @@ export class Home extends DurableObject<Env> {
     const rooms = [...form].flatMap(([key, value]) =>
       key.startsWith("room:") ? [[key.slice("room:".length), value] as const] : [],
     );
-    if (!valid(all) || !rooms.every(([, value]) => value === "" || valid(value))) {
+    const close = form.get("close") ?? "";
+    if (!valid(all) || ![...rooms.map(([, v]) => v), close].every((v) => v === "" || valid(v))) {
       return errorPage(`CO2 の目安は ${min} から ${max} までの数にしてください。`);
     }
     const [from = "", to = ""] = [form.get("quiet_from"), form.get("quiet_to")].map((v) => v ?? "");
@@ -414,6 +417,7 @@ export class Home extends DurableObject<Env> {
       ),
     );
     this.#records.setQuietHours(from === "" ? null : { from, to });
+    this.#records.setCloseLevel(close === "" ? null : Number(close));
     this.#records.setAlertKinds(OPTIONAL_KINDS.filter((kind) => form.has(`kind:${kind}`)));
     return redirectHome();
   }
@@ -428,6 +432,7 @@ export class Home extends DurableObject<Env> {
       co2Limit: this.#records.co2Limit(),
       quiet: this.#records.quietHours(),
       alertKinds: this.#records.alertKinds(),
+      closeLevel: this.#records.closeLevel(),
       notifyHost: URL.parse(this.#records.setting("notify_url") ?? "")?.host,
       hasAlertToken: this.#records.setting("alert_token") !== undefined,
       now: Date.now(),

@@ -107,6 +107,9 @@ CREATE TABLE room_alerts (
 ) WITHOUT ROWID;
 `;
 
+/** 目安を下回り、窓を閉めてよくなるのを待ち始めた時刻 */
+export const ALERT_BELOW_COLUMN = "ALTER TABLE room_alerts ADD COLUMN below_since INTEGER";
+
 const DEFAULT_QUIET_HOURS: QuietHours = { from: "22:00", to: "07:00" };
 
 /** 決めていないときの CO2 の目安 (ppm) と、決められる範囲 */
@@ -251,8 +254,8 @@ export class Records {
       if (latest === undefined || latest.co2 === null) continue;
       const over = latest.co2 > (co2_limit ?? all);
       this.#setOverSince(id, over ? (since ?? latest.at) : null);
-      // 目安を上げただけなので、「下がった」とは知らせない
-      if (!over && since !== null) this.deleteAlertState(room_id || id);
+      // 目安を変えただけで「下がった」とは知らせないよう、待っているものも忘れる
+      if (!over) this.deleteAlertState(room_id || id);
     }
   }
 
@@ -262,22 +265,28 @@ export class Records {
 
   alertState(key: string): AlertState | undefined {
     const row = this.#sql
-      .exec<{ kind: AlertKind; at: number; said: string; sent: number }>(
-        "SELECT kind, at, said, sent FROM room_alerts WHERE key = ?",
-        key,
-      )
+      .exec<{
+        kind: AlertKind;
+        at: number;
+        said: string;
+        sent: number;
+        below_since: number | null;
+      }>("SELECT kind, at, said, sent, below_since FROM room_alerts WHERE key = ?", key)
       .toArray()[0];
-    return row && { ...row, said: JSON.parse(row.said) as AlertKind[], sent: row.sent === 1 };
+    if (row === undefined) return undefined;
+    const { kind, at, said, sent, below_since: belowSince } = row;
+    return { kind, at, said: JSON.parse(said) as AlertKind[], sent: sent === 1, belowSince };
   }
 
-  saveAlertState(key: string, { kind, at, said, sent }: AlertState) {
+  saveAlertState(key: string, { kind, at, said, sent, belowSince }: AlertState) {
     this.#sql.exec(
-      "INSERT OR REPLACE INTO room_alerts (key, kind, at, said, sent) VALUES (?, ?, ?, ?, ?)",
+      "INSERT OR REPLACE INTO room_alerts (key, kind, at, said, sent, below_since) VALUES (?, ?, ?, ?, ?, ?)",
       key,
       kind,
       at,
       JSON.stringify(said),
       sent ? 1 : 0,
+      belowSince,
     );
   }
 
@@ -301,6 +310,17 @@ export class Records {
       "DELETE FROM room_alerts WHERE key NOT IN (SELECT value FROM json_each(?))",
       JSON.stringify(keys),
     );
+  }
+
+  /** 窓を閉めてよい CO2 の値。決めていなければ undefined */
+  closeLevel(): number | undefined {
+    const stored = this.setting("close_co2");
+    return stored === undefined ? undefined : Number(stored);
+  }
+
+  setCloseLevel(ppm: number | null) {
+    if (ppm === null) this.deleteSetting("close_co2");
+    else this.setSetting("close_co2", String(ppm));
   }
 
   /** 最初の知らせのほかに、使う段階。決めていなければ、すべて */
@@ -407,6 +427,17 @@ export class Records {
       );
     }
     return true;
+  }
+
+  /** since からの CO2 で、いちばん低い値 */
+  lowestCo2(deviceId: string, since: number): number | null {
+    return this.#sql
+      .exec<{ co2: number | null }>(
+        "SELECT min(co2) AS co2 FROM samples WHERE device_id = ? AND at >= ?",
+        deviceId,
+        since,
+      )
+      .one().co2;
   }
 
   /** 最後の記録。until を渡せば、それまでで最後のもの */
