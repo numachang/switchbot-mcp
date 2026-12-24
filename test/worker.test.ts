@@ -3,6 +3,7 @@ import { env } from "cloudflare:workers";
 import { createHmac } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { readConfig } from "../src/config";
+import { Records } from "../src/records";
 import { signedHeaders } from "../src/switchbot";
 import { parseEvent, webhookPath } from "../src/webhook";
 import {
@@ -276,6 +277,37 @@ describe("記録", () => {
     expect(await rows("SELECT count(*) AS n FROM samples WHERE device_id = 'CO2A'")).toEqual([
       { n: 3 },
     ]);
+  });
+
+  it("CO2 の目安を部屋ごとに決められ、空にすると全体に従う。範囲の外は断る", async () => {
+    stubHome();
+    const cookie = await sessionOf(await login(PASSWORD));
+    await press("/recording/start", cookie);
+    const save = (values: Record<string, string>) => {
+      const body = new URLSearchParams(values).toString();
+      return call("/co2-limits", {
+        method: "POST",
+        body,
+        headers: { cookie, origin: URL_BASE, "content-length": String(body.length) },
+      });
+    };
+    const limits = () =>
+      runInDurableObject(home(), (_, state) => {
+        const records = new Records(state.storage.sql);
+        const device = records.devices().find(({ id }) => id === "CO2A");
+        return [records.co2Limit(), device?.co2_limit];
+      });
+    expect(await limits()).toEqual([1000, null]);
+    expect((await save({ all: "1200", "room:R1": "1500" })).status).toBe(303);
+    expect(await limits()).toEqual([1200, 1500]);
+    const html = await (await call("/", { headers: { cookie } })).text();
+    expect(html).toContain('name="room:R1" type="number" min="500" max="5000" value="1500"');
+    for (const bad of [{ all: "" }, { all: "499" }, { all: "1200", "room:R1": "9e9" }]) {
+      expect((await save(bad)).status).toBe(400);
+    }
+    expect(await limits()).toEqual([1200, 1500]);
+    await save({ all: "1300", "room:R1": "" });
+    expect(await limits()).toEqual([1300, null]);
   });
 
   it("Webhook のパスが違えば 404、形が違えば 400", async () => {

@@ -62,6 +62,29 @@ DROP TABLE hourly;
 ALTER TABLE hourly_by_room RENAME TO hourly;
 `;
 
+/**
+ * 部屋ごとの CO2 の目安 (NULL なら全体の目安に従う)。
+ * あわせて、部屋を残し始める前の記録を、今の部屋のものにする (移していたかは分からないので、1 度だけ)
+ */
+export const CO2_LIMIT_AND_ROOM_BACKFILL = `
+ALTER TABLE rooms ADD COLUMN co2_limit INTEGER;
+UPDATE samples SET room_id = (SELECT room_id FROM devices WHERE id = device_id)
+  WHERE room_id = '' AND device_id IN (SELECT id FROM devices WHERE room_id <> '');
+INSERT INTO hourly (device_id, metric, hour, room_id, min, max, sum, count)
+  SELECT device_id, metric, hour, devices.room_id, min, max, sum, count
+  FROM hourly JOIN devices ON devices.id = device_id
+  WHERE hourly.room_id = '' AND devices.room_id <> ''
+  ON CONFLICT (device_id, metric, hour, room_id) DO UPDATE SET
+    min = min(min, excluded.min), max = max(max, excluded.max),
+    sum = sum + excluded.sum, count = count + excluded.count;
+DELETE FROM hourly
+  WHERE room_id = '' AND device_id IN (SELECT id FROM devices WHERE room_id <> '');
+`;
+
+/** 決めていないときの CO2 の目安 (ppm) と、決められる範囲 */
+export const DEFAULT_CO2_LIMIT = 1000;
+export const CO2_LIMIT_RANGE = { min: 500, max: 5000 } as const;
+
 const MINUTE_MS = 60 * 1000;
 const HOUR_MS = 60 * MINUTE_MS;
 const SAMPLE_RETENTION_MS = 90 * 24 * HOUR_MS;
@@ -82,6 +105,8 @@ export type StoredDevice = {
   name: string;
   room: string | null;
   room_id: string;
+  /** 部屋で決めた CO2 の目安。なければ null */
+  co2_limit: number | null;
   type: string;
   cloud: number;
   webhook_count: number;
@@ -167,9 +192,21 @@ export class Records {
   devices(): StoredDevice[] {
     return this.#sql
       .exec<StoredDevice>(
-        "SELECT devices.*, rooms.name AS room FROM devices LEFT JOIN rooms ON rooms.id = room_id",
+        "SELECT devices.*, rooms.name AS room, co2_limit FROM devices LEFT JOIN rooms ON rooms.id = room_id",
       )
       .toArray();
+  }
+
+  /** 全体の CO2 の目安 */
+  co2Limit(): number {
+    return Number(this.setting("co2_limit") ?? DEFAULT_CO2_LIMIT);
+  }
+
+  setCo2Limits(all: number, rooms: Map<string, number | null>) {
+    this.setSetting("co2_limit", String(all));
+    for (const [id, limit] of rooms) {
+      this.#sql.exec("UPDATE rooms SET co2_limit = ? WHERE id = ?", limit, id);
+    }
   }
 
   /** その名前の部屋の番号 (消して作り直した部屋は、同じ名前で番号が違う) */

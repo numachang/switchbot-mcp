@@ -1,7 +1,7 @@
 import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import type { Access } from "./oauth";
-import { type History, METRICS, type Records } from "./records";
+import { type History, METRICS, type Records, type StoredDevice } from "./records";
 import { isSensor } from "./switchbot";
 
 /*
@@ -56,7 +56,9 @@ const GetHistoryInput = z.object({
     .min(1)
     .max(9999)
     .optional()
-    .describe("この ppm を超えていた時間も返す (既定 1000。48 時間までの期間だけ)"),
+    .describe(
+      "この ppm を超えていた時間も返す (既定は、利用者が決めたその部屋の目安。48 時間までの期間だけ)",
+    ),
 });
 const GetCurrentInput = z.object({});
 
@@ -71,6 +73,11 @@ export function bucketFor(rangeMs: number, minMinutes: number): number {
 
 function identity({ name, room }: { name: string; room: string | null }) {
   return { name, ...(room !== null && { room }) };
+}
+
+/** 利用者が決めた CO2 の目安。部屋になければ全体のもの */
+function co2LimitOf(records: Records, device: StoredDevice): number {
+  return device.co2_limit ?? records.co2Limit();
 }
 
 function sensors(records: Records) {
@@ -103,6 +110,7 @@ function current(records: Records, now: number) {
         recordedAt: formatJst(latest.at),
         minutesAgo: Math.floor((now - latest.at) / 60_000),
         ...values,
+        ...(latest.co2 !== null && { co2Limit: co2LimitOf(records, device) }),
         ...(before !== undefined && { changeSince: formatJst(before.at), changes }),
       };
     }),
@@ -138,6 +146,7 @@ function createServer(records: Records, now: number): McpServer {
         "家の SwitchBot のセンサーの、温度 (℃)、湿度 (%)、CO2 (ppm) の記録を読む。機器の操作はできない。",
         "まず get_current で機器と今の値を見て、過去のことは get_history で読む。時刻は日本時間。",
         "部屋のことを聞かれたら room で機器を選び、答えるときも部屋の名前で呼ぶ。1 つの部屋に何台もあることも、room がない機器もある。",
+        "CO2 が高いかどうかは、一般の基準ではなく co2Limit (利用者が部屋ごとに決めた目安、ppm) と比べて言う。",
         "値は記録した時刻のもので、今この瞬間のものとは限らない。minutesAgo が大きければ、そのことを利用者に伝える。",
         "暮らしの目安で、安全のための警報ではない。",
         UNTRUSTED,
@@ -165,11 +174,12 @@ function createServer(records: Records, now: number): McpServer {
       inputSchema: GetHistoryInput,
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    ({ deviceId, since, until, room, co2Above = 1000 }) => {
+    ({ deviceId, since, until, room, co2Above }) => {
       const device = sensors(records).find((d) => d.id === deviceId);
       if (device === undefined) {
         return failure("その deviceId のセンサーはない。get_current で確かめる");
       }
+      const ppm = co2Above ?? co2LimitOf(records, device);
       const to = Math.min(until === undefined ? now : Date.parse(until), now);
       const from = since === undefined ? to - DAY_MS : Date.parse(since);
       if (from >= to) return failure("since は until と今より前にする");
@@ -192,8 +202,8 @@ function createServer(records: Records, now: number): McpServer {
         ...(raw &&
           history.summary.co2 !== undefined && {
             co2Above: {
-              ppm: co2Above,
-              minutes: records.minutesAbove(deviceId, { from, to, ppm: co2Above, roomIds }),
+              ppm,
+              minutes: records.minutesAbove(deviceId, { from, to, ppm, roomIds }),
             },
           }),
       });

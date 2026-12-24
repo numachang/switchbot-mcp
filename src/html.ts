@@ -1,5 +1,5 @@
 import type { Grant } from "./oauth";
-import type { SampleRow, StoredDevice } from "./records";
+import { CO2_LIMIT_RANGE, type SampleRow, type StoredDevice } from "./records";
 import type { Device, Reading } from "./switchbot";
 
 /* 画面の HTML。値は escapeHtml を通してから埋める */
@@ -34,6 +34,7 @@ function page(title: string, body: string, status = 200): Response {
 body { font-family: system-ui, sans-serif; max-width: 44rem; margin: 2rem auto; padding: 0 1rem; line-height: 1.6; }
 .scroll { overflow-x: auto; }
 table { border-collapse: collapse; width: 100%; }
+th, td:first-child { white-space: nowrap; }
 th, td { text-align: left; padding: 0.4rem 0.75rem 0.4rem 0; border-bottom: 1px solid #8886; }
 .warn { color: light-dark(#a40, #fa6); }
 input, button { font: inherit; padding: 0.5rem 0.75rem; }
@@ -131,6 +132,8 @@ export type RecordingState = {
   on: boolean;
   webhook: WebhookState;
   devices: { device: StoredDevice; latest: SampleRow | undefined }[];
+  /** 全体の CO2 の目安 */
+  co2Limit: number;
   now: number;
 };
 
@@ -183,6 +186,27 @@ ${button("/webhook/register", "Webhook を登録する")}`
 </table></div>
 ${bodies.length === 0 ? "" : `<details><summary>最後に届いた Webhook の中身</summary>${bodies.join("")}</details>`}
 ${button("/recording/stop", "記録を止める")}`;
+}
+
+/** CO2 を測っている部屋の目安。まだ CO2 の記録がなければ出さない */
+function co2LimitSection({ devices, co2Limit }: RecordingState): string {
+  const measured = devices.filter(({ latest }) => latest !== undefined && latest.co2 !== null);
+  if (measured.length === 0) return "";
+  const rooms = new Map(
+    measured.flatMap(({ device }) => (device.room === null ? [] : [[device.room_id, device]])),
+  );
+  const row = (label: string, name: string, value: number | null, extra: string) =>
+    `<tr><td><label for="${escapeHtml(name)}">${escapeHtml(label)}</label></td>
+<td><input id="${escapeHtml(name)}" name="${escapeHtml(name)}" type="number" min="${CO2_LIMIT_RANGE.min}" max="${CO2_LIMIT_RANGE.max}" value="${value ?? ""}" ${extra}> ppm</td></tr>`;
+  return `<h2>CO2 の目安</h2>
+<p>これを超えたら高いとみなす。AI の答えに使う。部屋の欄を空にすると、全体の目安に従う。</p>
+<form method="post" action="/co2-limits">
+<div class="scroll"><table><tbody>
+${row("全体", "all", co2Limit, "required")}
+${[...rooms].map(([id, device]) => row(device.room ?? "", `room:${id}`, device.co2_limit, `placeholder="${co2Limit}"`)).join("\n")}
+</tbody></table></div>
+<p><button>目安を保存する</button></p>
+</form>`;
 }
 
 function reportedText(reported: string | null): string {
@@ -245,6 +269,7 @@ export function homePage(
     "機器",
     `${body}
 ${recordingSection(recording)}
+${co2LimitSection(recording)}
 ${clientsSection(clients, recording.now)}
 <hr>
 ${button("/logout", "ログアウト")}`,

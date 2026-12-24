@@ -17,6 +17,7 @@ const ROUTES = new Set([
   "POST /recording/start",
   "POST /recording/stop",
   "POST /webhook/register",
+  "POST /co2-limits",
   "POST /clients/revoke",
 ]);
 const OAUTH_PATHS = new Set([

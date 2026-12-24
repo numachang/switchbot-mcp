@@ -5,7 +5,13 @@ import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/cli
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { bucketFor } from "../src/mcp";
 import { expireOAuth } from "../src/oauth";
-import { RECORD_TABLES, Records, ROOM_TABLES, type Source } from "../src/records";
+import {
+  CO2_LIMIT_AND_ROOM_BACKFILL,
+  RECORD_TABLES,
+  Records,
+  ROOM_TABLES,
+  type Source,
+} from "../src/records";
 import { call, login, newIp, PASSWORD, sessionOf, stubSwitchBot, URL_BASE } from "./helpers";
 
 const REDIRECT = "https://agent.example.com/oauth/callback";
@@ -243,6 +249,7 @@ describe("MCP の道具", () => {
           temperature: 21.5,
           humidity: 40,
           co2: 900,
+          co2Limit: 1000,
           changeSince: "2026-12-24 10:50",
           changes: { temperature: 1.5, humidity: 0, co2: 300 },
         },
@@ -354,7 +361,26 @@ describe("MCP の道具", () => {
     expect(devices[0]).not.toHaveProperty("changes");
   });
 
-  it("前の版の記録は、部屋が分からないものとして引き継ぐ", async () => {
+  it("CO2 の目安は、部屋で決めたもの、全体のものの順に使う", async () => {
+    const { tool } = await withSamples([
+      [40, 20, 1200],
+      [30, 20, 1600],
+      [20, 20, 900],
+    ]);
+    const used = async () => {
+      const { devices } = (await tool("get_current")).data as { devices: { co2Limit: number }[] };
+      const { co2Above } = (await tool("get_history", { deviceId: "CO2A" })).data;
+      return [devices[0]?.co2Limit, co2Above];
+    };
+    const set = (all: number, room: number | null) =>
+      inHome((sql) => new Records(sql).setCo2Limits(all, new Map([["R1", room]])));
+    await set(1100, null);
+    expect(await used()).toEqual([1100, { ppm: 1100, minutes: 20 }]);
+    await set(1100, 1500);
+    expect(await used()).toEqual([1500, { ppm: 1500, minutes: 10 }]);
+  });
+
+  it("前の版の記録を引き継ぎ、部屋が分かったあとの版で、今の部屋のものにする", async () => {
     await inHome((sql) => {
       for (const table of ["hourly", "samples", "devices", "rooms"])
         sql.exec(`DROP TABLE ${table}`);
@@ -366,16 +392,19 @@ describe("MCP の道具", () => {
       sql.exec("INSERT INTO samples VALUES ('CO2A', ?, 20, 40, 700, 'poll')", NOW - HOUR);
       sql.exec("INSERT INTO hourly VALUES ('CO2A', 'co2', ?, 700, 900, 1600, 2)", NOW - HOUR);
       sql.exec(ROOM_TABLES);
+      // 部屋が分かったあとの、同じ 1 時間の記録
+      sql.exec("INSERT INTO rooms VALUES ('R1', '寝室')");
+      sql.exec("UPDATE devices SET room_id = 'R1'");
+      sql.exec("INSERT INTO hourly VALUES ('CO2A', 'co2', ?, 'R1', 600, 600, 600, 1)", NOW - HOUR);
+      sql.exec(CO2_LIMIT_AND_ROOM_BACKFILL);
+      expect(sql.exec("SELECT room_id, min, max, sum, count FROM hourly").toArray()).toEqual([
+        { room_id: "R1", min: 600, max: 900, sum: 2200, count: 3 },
+      ]);
       const records = new Records(sql);
       const range = { from: NOW - 2 * HOUR, to: NOW, bucketMs: HOUR };
       expect(records.history("CO2A", { ...range, raw: true }).summary.co2?.max).toBe(700);
-      expect(records.history("CO2A", { ...range, raw: false }).summary.co2).toEqual({
-        min: 700,
-        average: 800,
-        max: 900,
-      });
       expect(records.stays("CO2A", { ...range, raw: true })).toEqual([
-        { since: NOW - HOUR, room: null },
+        { since: NOW - HOUR, room: "寝室" },
       ]);
     });
   });

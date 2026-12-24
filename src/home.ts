@@ -1,6 +1,13 @@
 import { DurableObject } from "cloudflare:workers";
 import { type Config, type Env, readConfig } from "./config";
-import { type DeviceRow, homePage, loginPage, problemsPage, type WebhookState } from "./html";
+import {
+  type DeviceRow,
+  errorPage,
+  homePage,
+  loginPage,
+  problemsPage,
+  type WebhookState,
+} from "./html";
 import { handleMcp } from "./mcp";
 import {
   authenticate,
@@ -14,7 +21,13 @@ import {
   revokeGrant,
   unauthorized,
 } from "./oauth";
-import { RECORD_TABLES, Records, ROOM_TABLES } from "./records";
+import {
+  CO2_LIMIT_AND_ROOM_BACKFILL,
+  CO2_LIMIT_RANGE,
+  RECORD_TABLES,
+  Records,
+  ROOM_TABLES,
+} from "./records";
 import { CLEAR_COOKIE, hasSession, passwordMatches, sessionCookie } from "./session";
 import {
   type Credentials,
@@ -40,6 +53,7 @@ const MIGRATIONS = [
   RECORD_TABLES,
   OAUTH_TABLES,
   ROOM_TABLES,
+  CO2_LIMIT_AND_ROOM_BACKFILL,
 ];
 
 const FAILURE_WINDOW_MS = 15 * 60 * 1000;
@@ -134,6 +148,8 @@ export class Home extends DurableObject<Env> {
       case "/webhook/register":
         await this.#registerWebhook(credentials, webhookUrl);
         return redirectHome();
+      case "/co2-limits":
+        return this.#saveCo2Limits(new URLSearchParams(await request.text()));
       case "/clients/revoke":
         revokeGrant(this.#sql, new URLSearchParams(await request.text()).get("id") ?? "");
         return redirectHome();
@@ -280,6 +296,25 @@ export class Home extends DurableObject<Env> {
     this.#records.setSetting("webhook_url", url);
   }
 
+  /** 部屋の欄が空なら、全体の目安に従う */
+  #saveCo2Limits(form: URLSearchParams): Response {
+    const { min, max } = CO2_LIMIT_RANGE;
+    const valid = (value: string) =>
+      /^\d{1,5}$/.test(value) && Number(value) >= min && Number(value) <= max;
+    const all = form.get("all") ?? "";
+    const rooms = [...form].flatMap(([key, value]) =>
+      key.startsWith("room:") ? [[key.slice("room:".length), value] as const] : [],
+    );
+    if (!valid(all) || !rooms.every(([, value]) => value === "" || valid(value))) {
+      return errorPage(`CO2 の目安は ${min} から ${max} までの数にしてください。`);
+    }
+    this.#records.setCo2Limits(
+      Number(all),
+      new Map(rooms.map(([id, value]) => [id, value === "" ? null : Number(value)])),
+    );
+    return redirectHome();
+  }
+
   #recordingState() {
     const webhook = this.#records.setting("webhook");
     return {
@@ -287,6 +322,7 @@ export class Home extends DurableObject<Env> {
       webhook:
         webhook === undefined ? { registered: false } : (JSON.parse(webhook) as WebhookState),
       devices: this.#sensors(),
+      co2Limit: this.#records.co2Limit(),
       now: Date.now(),
     };
   }
