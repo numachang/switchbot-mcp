@@ -12,12 +12,18 @@ export { Home } from "./home";
 const ROUTES = new Set([
   "GET /",
   "GET /healthz",
+  "GET /alerts",
   "POST /login",
   "POST /logout",
   "POST /recording/start",
   "POST /recording/stop",
   "POST /webhook/register",
   "POST /co2-limits",
+  "POST /alerts/token",
+  "POST /alerts/token/delete",
+  "POST /notify",
+  "POST /notify/test",
+  "POST /notify/delete",
   "POST /clients/revoke",
 ]);
 const OAUTH_PATHS = new Set([
@@ -53,6 +59,9 @@ export default {
       return new Response(null, { status: 404 });
     }
     if (isMcp && !request.headers.has("authorization")) return unauthorized(origin);
+    if (pathname === "/alerts" && !request.headers.has("authorization")) {
+      return new Response(null, { status: 401 });
+    }
     if (request.method === "POST") {
       const length = request.headers.get("content-length");
       const max = isMcp ? MAX_MCP_BODY_BYTES : MAX_BODY_BYTES;
