@@ -1,0 +1,43 @@
+{
+  "name": "switchbot-mcp",
+  "private": true,
+  "type": "module",
+  "cloudflare": {
+    "bindings": {
+      "SWITCHBOT_TOKEN": {
+        "description": "SwitchBot のアプリの開発者向けオプションに出る**トークン**。"
+      },
+      "SWITCHBOT_SECRET": {
+        "description": "同じ画面に出る**クライアントシークレット**。"
+      },
+      "ADMIN_PASSWORD": {
+        "description": "設定の画面と、AI をつなぐときの許可の画面に入るパスワード。**16 文字以上**で、自分で決める。"
+      }
+    }
+  },
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "setup": "node scripts/setup.ts",
+    "typecheck": "tsc --noEmit",
+    "lint": "biome check --error-on-warnings .",
+    "format": "biome check --write .",
+    "test": "vitest run",
+    "check": "npm run typecheck && npm run lint && npm test",
+    "build": "wrangler deploy --dry-run --outdir dist"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.6",
+    "@cloudflare/vitest-plugin": "1.13.2",
+    "@cloudflare/workers-types": "5.20261217.1",
+    "@modelcontextprotocol/client": "2.4.0",
+    "@types/node": "24.19.2",
+    "typescript": "5.9.3",
+    "vitest": "5.1.0",
+    "wrangler": "4.176.0"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/server": "2.4.0",
+    "zod": "4.6.7"
+  }
+}

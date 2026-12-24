@@ -1,0 +1,17 @@
+// switchbot-mcp の Worker の設定。npm run setup と Deploy to Cloudflare のボタンは、これをそのまま使う。
+// 秘密 (SWITCHBOT_TOKEN、SWITCHBOT_SECRET、ADMIN_PASSWORD) はここに書かず、setup かボタンの画面で入れる。
+// ボタンの画面は vars をすべて必須の入力にするので、vars は置かない (docs/design.md)。
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "switchbot-mcp",
+  "main": "src/worker.ts",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": { "enabled": true },
+  "durable_objects": {
+    "bindings": [{ "name": "HOME", "class_name": "Home" }]
+  },
+  // /healthz で動いている版を返す (デプロイのあと、Durable Object が新しい版になるまで少しかかるので、確かめるため)
+  "version_metadata": { "binding": "VERSION" },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Home"] }]
+}
