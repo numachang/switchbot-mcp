@@ -1,0 +1,5 @@
+# Deploy to Cloudflare のボタンが、ここにある名前をシークレットとして聞く (値は使わない)。
+# 手元で wrangler dev を動かすときは、.dev.vars に写して自分の値にする。
+SWITCHBOT_TOKEN=<トークン>
+SWITCHBOT_SECRET=<クライアントシークレット>
+ADMIN_PASSWORD=<16 文字以上のパスワード>

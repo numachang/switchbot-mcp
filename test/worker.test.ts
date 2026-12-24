@@ -1,0 +1,384 @@
+import { reset, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import { env } from "cloudflare:workers";
+import { createHmac } from "node:crypto";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { readConfig } from "../src/config";
+import { Records } from "../src/records";
+import { signedHeaders } from "../src/switchbot";
+import { parseEvent, webhookPath } from "../src/webhook";
+import {
+  call,
+  DEVICES,
+  login,
+  newIp,
+  PASSWORD,
+  sessionOf,
+  stubSwitchBot,
+  URL_BASE,
+} from "./helpers";
+
+afterEach(async () => {
+  await reset();
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+
+describe("入口", () => {
+  it("/healthz は ok、知らないパスとメソッドは 404", async () => {
+    expect(await (await call("/healthz")).text()).toMatch(/^ok/);
+    expect((await call("/nothing")).status).toBe(404);
+    expect((await call("/login")).status).toBe(404);
+  });
+
+  it("大きな本文は断る", async () => {
+    const body = "x".repeat(20_001);
+    const response = await call("/login", {
+      method: "POST",
+      body,
+      headers: { "content-length": String(body.length), origin: URL_BASE },
+    });
+    expect(response.status).toBe(413);
+  });
+});
+
+describe("ログイン", () => {
+  it("ログインしていなければ、機器を読まずにログインの画面を出す", async () => {
+    const mock = stubSwitchBot({});
+    expect(await (await call("/")).text()).toContain('action="/login"');
+    expect(mock).not.toHaveBeenCalled();
+  });
+
+  it("ほかのサイトから送られたものは断る", async () => {
+    expect((await login(PASSWORD, { origin: "https://evil.example" })).status).toBe(403);
+  });
+
+  it("違うパスワードが 10 回続いたら、正しくても止める。ほかの送り元は止めない", async () => {
+    const ip = newIp();
+    for (let i = 0; i < 10; i++) expect((await login("wrong", { ip })).status).toBe(401);
+    expect((await login(PASSWORD, { ip })).status).toBe(429);
+    expect((await login(PASSWORD)).status).toBe(303);
+  });
+
+  it("書き換えたクッキーと、期限の切れたクッキーは通さない", async () => {
+    stubSwitchBot({ "/v1.1/devices": { statusCode: 100, body: { deviceList: [] } } });
+    const cookie = await sessionOf(await login(PASSWORD));
+    const [name, value] = cookie.split("=") as [string, string];
+    const [expiresAt, signature] = value.split(".") as [string, string];
+    const forged = `${name}=${Number(expiresAt) + 1}.${signature}`;
+    const showsLogin = async (c: string) =>
+      (await (await call("/", { headers: { cookie: c } })).text()).includes('action="/login"');
+    expect(await showsLogin(cookie)).toBe(false);
+    expect(await showsLogin(forged)).toBe(true);
+    vi.useFakeTimers({ now: Number(expiresAt) + 1, toFake: ["Date"] });
+    expect(await showsLogin(cookie)).toBe(true);
+  });
+});
+
+describe("機器の一覧", () => {
+  it("クラウドサービスが有効なセンサーだけ今の値を読み、名前はエスケープする", async () => {
+    const mock = stubSwitchBot({
+      "/v1.1/devices": { statusCode: 100, body: { deviceList: DEVICES } },
+      "/v1.1/devices/CO2A/status": {
+        statusCode: 100,
+        body: { temperature: 22.5, humidity: 41, CO2: 1203, battery: 100 },
+      },
+    });
+    const cookie = await sessionOf(await login(PASSWORD));
+    const html = await (await call("/", { headers: { cookie } })).text();
+    expect(html).toContain("22.5 ℃ / 41 % / CO2 1203 ppm / 電池 100 %");
+    expect(html).toContain("寝室&lt;b&gt;");
+    expect(html).toContain("クラウドサービスが無効");
+    expect(html).toContain("2 階&lt;i&gt;");
+    expect(mock).toHaveBeenCalledTimes(2);
+  });
+
+  it("SwitchBot の失敗は、画面で伝える", async () => {
+    const cookie = await sessionOf(await login(PASSWORD));
+    stubSwitchBot({ "/v1.1/devices": { statusCode: 190, body: {} } });
+    expect(await (await call("/", { headers: { cookie } })).text()).toContain("statusCode 190");
+  });
+});
+
+describe("設定と署名", () => {
+  it("足りないもの、例のままのもの、短いパスワードを挙げ、値は出さない", () => {
+    expect(readConfig(env)).toMatchObject({ adminPassword: PASSWORD });
+    expect(readConfig({ SWITCHBOT_TOKEN: "<トークン>", ADMIN_PASSWORD: "x" })).toEqual({
+      problems: ["SWITCHBOT_TOKEN が例のまま", "SWITCHBOT_SECRET がない"],
+    });
+    const short = readConfig({ SWITCHBOT_TOKEN: "t", SWITCHBOT_SECRET: "s", ADMIN_PASSWORD: "hi" });
+    expect(JSON.stringify(short)).toContain("短い");
+    expect(JSON.stringify(short)).not.toContain("hi");
+  });
+
+  it("署名は token + t + nonce の HMAC-SHA256 (base64)", () => {
+    expect(signedHeaders({ token: "T", secret: "S" }, 1661927531000, "N")).toEqual({
+      authorization: "T",
+      t: "1661927531000",
+      nonce: "N",
+      sign: createHmac("sha256", "S").update("T1661927531000N").digest("base64"),
+    });
+  });
+});
+
+describe("記録", () => {
+  const HOOK = webhookPath("test-secret");
+  const MINUTE = 60_000;
+  // 時の変わり目をまたがないよう、時刻を決めておく
+  const T0 = Date.UTC(2026, 11, 24, 3, 0, 0);
+  const OK = { statusCode: 100, body: {} };
+  const status = (co2: number) => ({
+    statusCode: 100,
+    body: { temperature: 20, humidity: 40, CO2: co2 },
+  });
+
+  function stubHome(options: { urls?: unknown; co2?: number } = {}) {
+    return stubSwitchBot({
+      "/v1.1/devices": { statusCode: 100, body: { deviceList: DEVICES } },
+      "/v1.1/devices/CO2A/status": status(options.co2 ?? 800),
+      "/v1.1/webhook/queryWebhook": options.urls ?? { statusCode: 100, body: { urls: [] } },
+      "/v1.1/webhook/setupWebhook": OK,
+      "/v1.1/webhook/deleteWebhook": OK,
+    });
+  }
+
+  const at = (now: number) => vi.useFakeTimers({ now, toFake: ["Date"] });
+  const paths = (mock: ReturnType<typeof stubSwitchBot>) =>
+    mock.mock.calls.map(([input]) => new URL(String(input)).pathname);
+
+  async function press(path: string, cookie: string) {
+    const response = await call(path, {
+      method: "POST",
+      headers: { cookie, origin: URL_BASE, "content-length": "0" },
+    });
+    expect(response.status).toBe(303);
+  }
+
+  function send(context: Record<string, unknown>, path = HOOK) {
+    return call(path, {
+      method: "POST",
+      body: JSON.stringify({ eventType: "changeReport", eventVersion: "1", context }),
+    });
+  }
+
+  const home = () => env.HOME.getByName("home");
+  const rows = (sql: string) =>
+    runInDurableObject(home(), (_, state) => state.storage.sql.exec(sql).toArray());
+
+  const ROOMS =
+    "SELECT devices.id, rooms.name AS room, cloud FROM devices LEFT JOIN rooms ON rooms.id = room_id ORDER BY 1";
+
+  it("ログインしていなければ始められない", async () => {
+    const mock = stubHome();
+    await call("/recording/start", {
+      method: "POST",
+      headers: { origin: URL_BASE, "content-length": "0" },
+    });
+    expect(mock).not.toHaveBeenCalled();
+    expect(await runDurableObjectAlarm(home())).toBe(false);
+  });
+
+  it("始めると値を残して Webhook を登録し、届いた値を 1 分に 1 件残して 1 時間ごとにまとめる", async () => {
+    at(T0);
+    const mock = stubHome();
+    const cookie = await sessionOf(await login(PASSWORD));
+    await press("/recording/start", cookie);
+    const setup = mock.mock.calls.findIndex(([url]) => String(url).endsWith("/setupWebhook"));
+    const init = (mock.mock.calls[setup] as unknown[])[1] as RequestInit;
+    expect(JSON.parse(String(init.body))).toEqual({
+      action: "setupWebhook",
+      url: URL_BASE + HOOK,
+      deviceList: "ALL",
+    });
+
+    at(T0 + 2 * MINUTE);
+    // MAC は区切りや大文字小文字が違っても引ける
+    expect(
+      (await send({ deviceMac: "co:2a", temperature: 22, humidity: 50, CO2: 1000 })).status,
+    ).toBe(200);
+    at(T0 + 2 * MINUTE + 30_000);
+    await send({ deviceMac: "CO2A", temperature: 99, humidity: 99, CO2: 5000 });
+    at(T0 + 3 * MINUTE);
+    await send({ deviceMac: "CO2A", temperature: 500, humidity: 50, CO2: 0 });
+    await send({ deviceMac: "UNKNOWN", temperature: 1, humidity: 1 });
+
+    expect(await rows("SELECT at, temperature, humidity, co2, source FROM samples")).toEqual([
+      { at: T0, temperature: 20, humidity: 40, co2: 800, source: "poll" },
+      { at: T0 + 2 * MINUTE, temperature: 22, humidity: 50, co2: 1000, source: "webhook" },
+      { at: T0 + 3 * MINUTE, temperature: null, humidity: 50, co2: null, source: "webhook" },
+    ]);
+    expect(
+      await rows("SELECT metric, hour, min, max, sum, count FROM hourly ORDER BY metric"),
+    ).toEqual([
+      { metric: "co2", hour: T0, min: 800, max: 1000, sum: 1800, count: 2 },
+      { metric: "humidity", hour: T0, min: 40, max: 50, sum: 140, count: 3 },
+      { metric: "temperature", hour: T0, min: 20, max: 22, sum: 42, count: 2 },
+    ]);
+    const html = await (await call("/", { headers: { cookie } })).text();
+    expect(html).toContain("登録済み");
+    expect(html).toContain("3 件、最後は1 分以内");
+  });
+
+  it("部屋を一覧から取り、画面を開けば変えた部屋も残す。部屋がなければ null", async () => {
+    const mock = stubHome();
+    const cookie = await sessionOf(await login(PASSWORD));
+    await press("/recording/start", cookie);
+    const list = mock.mock.calls.findIndex(([url]) => String(url).endsWith("/devices"));
+    const init = (mock.mock.calls[list] as unknown[])[1] as RequestInit;
+    expect(new Headers(init.headers).get("src")).toBe("OpenClaw");
+    const stored = () => rows(ROOMS);
+    expect(await stored()).toEqual([
+      { id: "CO2A", room: "2 階<i>", cloud: 1 },
+      { id: "HUB1", room: null, cloud: 1 },
+      { id: "MTR1", room: null, cloud: 0 },
+    ]);
+    stubSwitchBot({
+      "/v1.1/devices": {
+        statusCode: 100,
+        body: { deviceList: [{ ...DEVICES[0], roomName: "書斎" }] },
+      },
+    });
+    await call("/", { headers: { cookie } });
+    expect((await stored())[0]).toEqual({ id: "CO2A", room: "書斎", cloud: 1 });
+  });
+
+  it("alarm のたびに、部屋の変更、足した機器、消した機器に追従する。一覧が引けなければ前のまま", async () => {
+    at(T0);
+    stubHome();
+    await press("/recording/start", await sessionOf(await login(PASSWORD)));
+    const stored = () => rows(ROOMS);
+    const alarmWith = async (minutes: number, list: unknown) => {
+      at(T0 + minutes * MINUTE);
+      stubSwitchBot({
+        "/v1.1/devices": list,
+        "/v1.1/devices/CO2A/status": status(700),
+        "/v1.1/devices/NEW1/status": status(500),
+      });
+      expect(await runDurableObjectAlarm(home())).toBe(true);
+    };
+    const added = { ...DEVICES[0], deviceId: "NEW1", roomID: "R2", roomName: "子供部屋" };
+    const list = (deviceList: unknown[]) => ({ statusCode: 100, body: { deviceList } });
+
+    await alarmWith(10, list([{ ...DEVICES[0], roomName: "書斎" }, added]));
+    const changed = [
+      { id: "CO2A", room: "書斎", cloud: 1 },
+      { id: "HUB1", room: null, cloud: 0 },
+      { id: "MTR1", room: null, cloud: 0 },
+      { id: "NEW1", room: "子供部屋", cloud: 1 },
+    ];
+    expect(await stored()).toEqual(changed);
+    expect(await rows("SELECT co2 FROM samples WHERE device_id = 'NEW1'")).toEqual([{ co2: 500 }]);
+
+    await alarmWith(20, { statusCode: 190, body: {} });
+    expect(await stored()).toEqual(changed);
+
+    await alarmWith(30, list([added]));
+    expect((await stored())[0]).toEqual({ id: "CO2A", room: "書斎", cloud: 0 });
+    // 消した機器はもう取りにいかず、前の記録は残る
+    expect(await rows("SELECT count(*) AS n FROM samples WHERE device_id = 'CO2A'")).toEqual([
+      { n: 3 },
+    ]);
+  });
+
+  it("CO2 の目安を部屋ごとに決められ、空にすると全体に従う。範囲の外は断る", async () => {
+    stubHome();
+    const cookie = await sessionOf(await login(PASSWORD));
+    await press("/recording/start", cookie);
+    const save = (values: Record<string, string>) => {
+      const body = new URLSearchParams(values).toString();
+      return call("/co2-limits", {
+        method: "POST",
+        body,
+        headers: { cookie, origin: URL_BASE, "content-length": String(body.length) },
+      });
+    };
+    const limits = () =>
+      runInDurableObject(home(), (_, state) => {
+        const records = new Records(state.storage.sql);
+        const device = records.devices().find(({ id }) => id === "CO2A");
+        return [records.co2Limit(), device?.co2_limit];
+      });
+    expect(await limits()).toEqual([1000, null]);
+    expect((await save({ all: "1200", "room:R1": "1500" })).status).toBe(303);
+    expect(await limits()).toEqual([1200, 1500]);
+    const html = await (await call("/", { headers: { cookie } })).text();
+    expect(html).toContain('name="room:R1" type="number" min="500" max="5000" value="1500"');
+    for (const bad of [{ all: "" }, { all: "499" }, { all: "1200", "room:R1": "9e9" }]) {
+      expect((await save(bad)).status).toBe(400);
+    }
+    expect(await limits()).toEqual([1200, 1500]);
+    await save({ all: "1300", "room:R1": "" });
+    expect(await limits()).toEqual([1300, null]);
+  });
+
+  it("Webhook のパスが違えば 404、形が違えば 400", async () => {
+    expect((await send({ deviceMac: "CO2A" }, `${HOOK}x`)).status).toBe(404);
+    expect((await call(HOOK, { method: "POST", body: "{" })).status).toBe(400);
+    expect((await call(HOOK, { method: "POST", body: "null" })).status).toBe(400);
+  });
+
+  it("alarm は、新しい記録のない機器だけを取りにいき、次の alarm を決める", async () => {
+    at(T0);
+    const mock = stubHome();
+    await press("/recording/start", await sessionOf(await login(PASSWORD)));
+    at(T0 + 9 * MINUTE);
+    await send({ deviceMac: "CO2A", temperature: 21, humidity: 41, CO2: 900 });
+    mock.mockClear();
+    at(T0 + 10 * MINUTE);
+    expect(await runDurableObjectAlarm(home())).toBe(true);
+    expect(paths(mock)).toEqual(["/v1.1/devices"]);
+    mock.mockClear();
+    at(T0 + 20 * MINUTE);
+    expect(await runDurableObjectAlarm(home())).toBe(true);
+    expect(paths(mock)).toEqual(["/v1.1/devices", "/v1.1/devices/CO2A/status"]);
+    expect(await rows("SELECT count(*) AS n FROM samples")).toEqual([{ n: 3 }]);
+  });
+
+  it("日に 1 度、90 日より古い値を消す。まとめは残す", async () => {
+    at(T0);
+    stubHome();
+    await press("/recording/start", await sessionOf(await login(PASSWORD)));
+    at(T0 + 91 * 24 * 60 * MINUTE);
+    await runDurableObjectAlarm(home());
+    expect(await rows(`SELECT count(*) AS n FROM samples WHERE at = ${T0}`)).toEqual([{ n: 0 }]);
+    expect(await rows("SELECT count(*) AS n FROM hourly WHERE metric = 'co2'")).toEqual([{ n: 2 }]);
+  });
+
+  it.each([
+    [
+      "ほかの URL がある",
+      { statusCode: 100, body: { urls: ["https://other.example/hook"] } },
+      "other.example",
+    ],
+    ["確かめられない", { statusCode: 190, body: {}, message: "odd" }, "odd"],
+  ])("Webhook の登録: %s なら上書きせず、記録は始める。押せば登録する", async (_, urls, note) => {
+    const mock = stubHome({ urls });
+    const cookie = await sessionOf(await login(PASSWORD));
+    await press("/recording/start", cookie);
+    expect(paths(mock)).not.toContain("/v1.1/webhook/setupWebhook");
+    expect(await rows("SELECT count(*) AS n FROM samples")).toEqual([{ n: 1 }]);
+    expect(await (await call("/", { headers: { cookie } })).text()).toContain(note);
+    await press("/webhook/register", cookie);
+    expect(paths(mock)).toContain("/v1.1/webhook/setupWebhook");
+    expect(await (await call("/", { headers: { cookie } })).text()).toContain("登録済み");
+  });
+
+  it("止めると、Webhook を消し、届いても残さず、alarm も止まる", async () => {
+    const mock = stubHome();
+    const cookie = await sessionOf(await login(PASSWORD));
+    await press("/recording/start", cookie);
+    await press("/recording/stop", cookie);
+    expect(paths(mock)).toContain("/v1.1/webhook/deleteWebhook");
+    expect(await runDurableObjectAlarm(home())).toBe(false);
+    await send({ deviceMac: "CO2A", temperature: 21, humidity: 41, CO2: 900 });
+    expect(await rows("SELECT webhook_count FROM devices WHERE id = 'CO2A'")).toEqual([
+      { webhook_count: 0 },
+    ]);
+  });
+
+  it("華氏は摂氏に直す", () => {
+    const body = JSON.stringify({
+      context: { deviceMac: "A", temperature: 72.5, scale: "FAHRENHEIT" },
+    });
+    expect(parseEvent(body)?.reading.temperature).toBe(22.5);
+  });
+});
